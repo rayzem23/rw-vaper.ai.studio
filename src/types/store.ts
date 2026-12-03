@@ -1,0 +1,239 @@
+export interface StoreSettings {
+  brand_name: string;
+  logo_url: string;
+  instagram_handle: string;
+  support_whatsapp: string;
+  legal_notice: string;
+}
+
+export interface Region {
+  id: number;
+  slug: string;
+  name: string;
+  state: string;
+  isActive: boolean;
+  deliveryFee: number;
+  deliveryTime: string;
+  whatsapp: string;
+  pickupInfo: string;
+  notice: string;
+}
+
+export interface Category {
+  id: number;
+  name: string;
+  slug: string;
+  description: string;
+  display_order: number;
+  is_active?: number;
+  productCount?: number;
+}
+
+export interface ProductVariant {
+  id: number;
+  name: string;
+  sku: string;
+  quantity: number;
+  isAvailable: boolean;
+}
+
+export interface Product {
+  id: number;
+  categoryId: number;
+  categoryName: string;
+  categorySlug: string;
+  name: string;
+  slug: string;
+  description: string;
+  price: number;
+  imageUrl: string;
+  isFeatured: boolean;
+  lowStockThreshold: number;
+  totalStock: number;
+  isAvailable: boolean;
+  variants: ProductVariant[];
+}
+
+export interface CartItem {
+  productId: number;
+  variantId: number;
+  productName: string;
+  variantName: string;
+  price: number;
+  imageUrl: string;
+  quantity: number;
+  maxStock: number;
+}
+
+export interface CustomerFormValues {
+  fullName: string;
+  phone: string;
+  cep: string;
+  street: string;
+  number: string;
+  complement: string;
+  neighborhood: string;
+  city: string;
+  reference: string;
+}
+
+export interface OrderReceipt {
+  id: number;
+  orderCode: string;
+  regionName: string;
+  regionWhatsapp: string;
+  deliveryTime: string;
+  customer: CustomerFormValues;
+  items: Array<{
+    productId: number;
+    variantId: number;
+    productName: string;
+    variantName: string;
+    unitPrice: number;
+    quantity: number;
+    lineTotal: number;
+  }>;
+  subtotal: number;
+  deliveryFee: number;
+  total: number;
+  status: string;
+  createdAt: string;
+}
+
+export interface AdminVariantStock {
+  id?: number;
+  name: string;
+  sku: string;
+  isActive: boolean;
+  stockByRegion: Record<number, { quantity: number; isAvailable: boolean }>;
+}
+
+export interface AdminProduct {
+  id: number;
+  categoryId: number;
+  categoryName: string;
+  name: string;
+  slug: string;
+  description: string;
+  price: number;
+  imageUrl: string;
+  isFeatured: boolean;
+  isActive: boolean;
+  lowStockThreshold: number;
+  createdAt: string;
+  updatedAt: string;
+  variants: AdminVariantStock[];
+}
+
+export interface AdminDashboardData {
+  stats: {
+    totalProducts: number;
+    activeProducts: number;
+    totalCategories: number;
+    totalOrders: number;
+    totalRevenue: number;
+  };
+  stockByRegion: Array<{
+    regionId: number;
+    regionSlug: string;
+    regionName: string;
+    totalUnits: number;
+    availableProducts: number;
+  }>;
+  lowStockAlerts: Array<{
+    productId: number;
+    productName: string;
+    imageUrl: string;
+    threshold: number;
+    variantId: number;
+    variantName: string;
+    regionId: number;
+    regionName: string;
+    regionSlug: string;
+    quantity: number;
+    isAvailable: number;
+  }>;
+  recentOrders: Array<{
+    id: number;
+    orderCode: string;
+    regionName: string;
+    customerName: string;
+    total: number;
+    status: string;
+    createdAt: string;
+  }>;
+}
+
+export interface AdminOrder {
+  id: number;
+  order_code: string;
+  region_name: string;
+  customer_name: string;
+  customer_phone: string;
+  cep: string;
+  street: string;
+  number: string;
+  complement: string;
+  neighborhood: string;
+  city: string;
+  reference: string;
+  subtotal: number;
+  delivery_fee: number;
+  total: number;
+  status: string;
+  notes: string;
+  created_at: string;
+  items: Array<{
+    id: number;
+    product_name: string;
+    variant_name: string;
+    unit_price: number;
+    quantity: number;
+    line_total: number;
+  }>;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  admin_username: string;
+  action: string;
+  entity_type: string;
+  entity_id: number | null;
+  summary: string;
+  details_json: string;
+  created_at: string;
+}
+
+export interface CustomerProfile {
+  id: number;
+  fullName: string;
+  email: string;
+  phone: string;
+  cep: string;
+  street: string;
+  number: string;
+  complement: string;
+  neighborhood: string;
+  city: string;
+  reference: string;
+}
+
+export interface CustomerOrderSummary {
+  id: number;
+  orderCode: string;
+  regionName: string;
+  total: number;
+  status: string;
+  createdAt: string;
+  items: Array<{
+    productName: string;
+    variantName: string;
+    quantity: number;
+    lineTotal: number;
+  }>;
+}
+
+export type UnifiedLoginResponse =
+  | { role: 'admin'; token: string; username: string }
+  | { role: 'customer'; token: string; customer: CustomerProfile };
+
