@@ -11,9 +11,8 @@ function getSessionSecret(): string {
 }
 
 export interface AuthTokenPayload {
-  role: 'admin' | 'customer';
+  role: 'admin';
   username: string;
-  customerId?: number;
   exp: number;
 }
 
@@ -21,7 +20,6 @@ export type AdminTokenPayload = AuthTokenPayload;
 
 export interface AuthenticatedRequest extends Request {
   adminUser?: AuthTokenPayload;
-  customerUser?: AuthTokenPayload;
 }
 
 /**
@@ -62,21 +60,9 @@ export function signAdminToken(username: string): string {
 }
 
 /**
- * Emite token HMAC-SHA256 assinado no servidor para cliente (válido por 24 horas).
- */
-export function signCustomerToken(customerId: number, email: string): string {
-  return signPayload({
-    role: 'customer',
-    username: email,
-    customerId,
-    exp: Date.now() + 24 * 60 * 60 * 1000,
-  });
-}
-
-/**
  * Valida token HMAC-SHA256 assinado no servidor.
  */
-export function verifyAuthToken(token: string): AuthTokenPayload | null {
+export function verifyAdminToken(token: string): AuthTokenPayload | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
@@ -93,7 +79,7 @@ export function verifyAuthToken(token: string): AuthTokenPayload | null {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as AuthTokenPayload;
     if (
       !parsed ||
-      (parsed.role !== 'admin' && parsed.role !== 'customer') ||
+      parsed.role !== 'admin' ||
       typeof parsed.username !== 'string' ||
       typeof parsed.exp !== 'number'
     ) {
@@ -106,18 +92,6 @@ export function verifyAuthToken(token: string): AuthTokenPayload | null {
   }
 }
 
-export function verifyAdminToken(token: string): AuthTokenPayload | null {
-  const payload = verifyAuthToken(token);
-  if (!payload || payload.role !== 'admin') return null;
-  return payload;
-}
-
-export function verifyCustomerToken(token: string): AuthTokenPayload | null {
-  const payload = verifyAuthToken(token);
-  if (!payload || payload.role !== 'customer' || typeof payload.customerId !== 'number') return null;
-  return payload;
-}
-
 /**
  * Verifica estado de inicialização da conta administrativa.
  */
@@ -128,16 +102,6 @@ export async function getAdminAuthStatus(): Promise<{ needsSetup: boolean; usesE
   }
   const row = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM admin_users`)) ?? { c: 0 };
   return { needsSetup: row.c === 0, usesEnvOverride: false };
-}
-
-/**
- * Extrai cliente autenticado se houver Bearer Token válido de cliente (opcional).
- */
-export function getOptionalCustomerFromRequest(req: Request): AuthTokenPayload | null {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice('Bearer '.length).trim();
-  return verifyCustomerToken(token);
 }
 
 /**
@@ -158,26 +122,5 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
   }
 
   req.adminUser = payload;
-  next();
-}
-
-/**
- * Middleware Express que exige Bearer Token válido de cliente.
- */
-export function requireCustomer(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Faça login para acessar sua conta.' });
-    return;
-  }
-
-  const token = header.slice('Bearer '.length).trim();
-  const payload = verifyCustomerToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Sessão expirada ou inválida. Entre novamente.' });
-    return;
-  }
-
-  req.customerUser = payload;
   next();
 }

@@ -1,6 +1,6 @@
-import { Headphones, LogIn, LogOut, MapPin, Menu, ShieldCheck, ShoppingBag, User, X } from 'lucide-react';
+import { Headphones, MapPin, Menu, ShieldCheck, ShoppingBag, X } from 'lucide-react';
 import { useState } from 'react';
-import type { CustomerProfile, Region } from '../../types/store';
+import type { Region } from '../../types/store';
 import { BrandWordmark } from '../BrandWordmark';
 
 interface HeaderProps {
@@ -9,16 +9,10 @@ interface HeaderProps {
   selectedRegion: Region | null;
   cartCount: number;
   activeView: 'store' | 'admin';
-  isAdminLoggedIn: boolean;
-  adminUsername: string;
-  customerUser: CustomerProfile | null;
   onNavigateView: (view: 'store' | 'admin') => void;
   onOpenRegionModal: () => void;
   onOpenCart: () => void;
   onOpenSupport: () => void;
-  onOpenLogin: () => void;
-  onOpenAccount: () => void;
-  onLogout: () => void;
 }
 
 export function Header({
@@ -27,16 +21,10 @@ export function Header({
   selectedRegion,
   cartCount,
   activeView,
-  isAdminLoggedIn,
-  adminUsername,
-  customerUser,
   onNavigateView,
   onOpenRegionModal,
   onOpenCart,
   onOpenSupport,
-  onOpenLogin,
-  onOpenAccount,
-  onLogout,
 }: HeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -51,8 +39,6 @@ export function Header({
     }
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' });
   };
-
-  const customerFirstName = customerUser?.fullName.trim().split(/\s+/)[0] ?? '';
 
   return (
     <header className="sticky top-0 z-40 border-b border-white/10 bg-[#121216]/95 backdrop-blur-md">
@@ -91,26 +77,24 @@ export function Header({
           >
             Atendimento
           </button>
-          {(isAdminLoggedIn || activeView === 'admin') && (
+          {activeView === 'admin' && (
             <button
               type="button"
-              onClick={() => onNavigateView(activeView === 'admin' ? 'store' : 'admin')}
-              className={`whitespace-nowrap shrink-0 transition-colors ${
-                activeView === 'admin' ? 'text-[#DC2626] font-semibold' : 'hover:text-white'
-              }`}
+              onClick={() => onNavigateView('store')}
+              className="whitespace-nowrap shrink-0 font-semibold text-[#DC2626] transition-colors hover:text-white"
             >
-              {activeView === 'admin' ? 'Voltar à Loja' : 'Painel Admin'}
+              Voltar à Loja
             </button>
           )}
         </nav>
 
-        {/* Zona 3: Região, Atendimento, Login Opcional e Carrinho */}
+        {/* Zona 3: Região, Atendimento e Carrinho */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
           <button
             type="button"
             onClick={onOpenRegionModal}
             title="Trocar região de atendimento"
-            className="flex h-10 max-w-[116px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#121216] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:border-[#DC2626]/60 hover:bg-[#18181D] sm:max-w-none sm:px-3"
+            className="flex h-10 max-w-[140px] items-center gap-1.5 rounded-lg border border-white/10 bg-[#121216] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:border-[#DC2626]/60 hover:bg-[#18181D] sm:max-w-none sm:px-3"
           >
             <MapPin className="h-3.5 w-3.5 shrink-0 text-[#DC2626]" />
             <span className="truncate">{selectedRegion ? selectedRegion.name : 'Região'}</span>
@@ -125,50 +109,6 @@ export function Header({
             <Headphones className="h-3.5 w-3.5 text-[#A1A1AA]" />
             <span>Atendimento</span>
           </button>
-
-          {isAdminLoggedIn ? (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onNavigateView(activeView === 'admin' ? 'store' : 'admin')}
-                title="Acesso administrativo conectado"
-                className="flex h-10 items-center gap-1.5 rounded-lg border border-[#DC2626]/50 bg-[#DC2626]/15 px-2.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#DC2626]/25 sm:px-3"
-              >
-                <ShieldCheck className="h-3.5 w-3.5 text-[#EF4444]" />
-                <span className="hidden sm:inline">{adminUsername}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onLogout}
-                title="Sair da conta"
-                aria-label="Sair da conta"
-                className="flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 bg-[#121216] text-[#A1A1AA] transition-colors hover:border-[#DC2626]/50 hover:text-white"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            </div>
-          ) : customerUser ? (
-            <button
-              type="button"
-              onClick={onOpenAccount}
-              aria-label="Minha conta"
-              className="flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#121216] px-2.5 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:border-[#DC2626]/60 hover:bg-[#18181D] sm:px-3"
-            >
-              <User className="h-3.5 w-3.5 text-[#DC2626]" />
-              <span className="hidden sm:inline">{customerFirstName}</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenLogin}
-              aria-label="Entrar (opcional)"
-              title="Entrar (login opcional)"
-              className="flex h-10 items-center gap-1.5 rounded-lg border border-white/10 bg-[#121216] px-2.5 text-xs font-medium text-[#FAFAFA] whitespace-nowrap shrink-0 transition-colors hover:border-[#DC2626]/60 hover:bg-[#18181D] sm:px-3"
-            >
-              <LogIn className="h-3.5 w-3.5 text-[#DC2626]" />
-              <span className="hidden sm:inline">Entrar</span>
-            </button>
-          )}
 
           <button
             type="button"
@@ -215,54 +155,17 @@ export function Header({
             >
               Atendimento
             </button>
-            {isAdminLoggedIn ? (
+            {activeView === 'admin' && (
               <button
                 type="button"
                 onClick={() => {
                   setMobileMenuOpen(false);
-                  onLogout();
-                }}
-                className="flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-[#FAFAFA] hover:bg-white/5"
-              >
-                <LogOut className="h-4 w-4 text-[#DC2626]" />
-                <span>Sair ({adminUsername})</span>
-              </button>
-            ) : customerUser ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenAccount();
-                }}
-                className="flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-[#FAFAFA] hover:bg-white/5"
-              >
-                <User className="h-4 w-4 text-[#DC2626]" />
-                <span>Minha conta ({customerFirstName})</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenLogin();
-                }}
-                className="flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-[#FAFAFA] hover:bg-white/5"
-              >
-                <LogIn className="h-4 w-4 text-[#DC2626]" />
-                <span>Entrar (opcional)</span>
-              </button>
-            )}
-            {(isAdminLoggedIn || activeView === 'admin') && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onNavigateView(activeView === 'admin' ? 'store' : 'admin');
+                  onNavigateView('store');
                 }}
                 className="flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-[#DC2626] hover:bg-white/5"
               >
                 <ShieldCheck className="h-4 w-4" />
-                <span>{activeView === 'admin' ? 'Voltar à Loja' : 'Painel Admin'}</span>
+                <span>Voltar à Loja</span>
               </button>
             )}
           </div>

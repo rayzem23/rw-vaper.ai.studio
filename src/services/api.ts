@@ -5,13 +5,10 @@ import type {
   AuditLogEntry,
   Category,
   CustomerFormValues,
-  CustomerOrderSummary,
-  CustomerProfile,
   OrderReceipt,
   Product,
   Region,
   StoreSettings,
-  UnifiedLoginResponse,
 } from '../types/store';
 
 async function requestJson<T>(url: string, options: RequestInit = {}, token?: string | null): Promise<T> {
@@ -54,40 +51,17 @@ export const api = {
       `/api/cep/${cep.replace(/\D/g, '')}`
     ),
 
-  createOrder: (
-    payload: {
-      regionSlug: string;
-      ageConfirmed: boolean;
-      customer: CustomerFormValues;
-      notes: string;
-      items: Array<{ productId: number; variantId: number; quantity: number }>;
-    },
-    customerToken?: string | null
-  ) =>
-    requestJson<{ order: OrderReceipt }>(
-      '/api/orders',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      customerToken
-    ),
-
-  // Autenticação opcional unificada (Admin ou Cliente)
-  loginUnified: (identifier: string, password: string) =>
-    requestJson<UnifiedLoginResponse>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ identifier, password }),
-    }),
-
-  registerCustomer: (payload: { fullName: string; email: string; phone: string; password: string }) =>
-    requestJson<{ role: 'customer'; token: string; customer: CustomerProfile }>('/api/auth/register', {
+  createOrder: (payload: {
+    regionSlug: string;
+    ageConfirmed: boolean;
+    customer: CustomerFormValues;
+    notes: string;
+    items: Array<{ productId: number; variantId: number; quantity: number }>;
+  }) =>
+    requestJson<{ order: OrderReceipt }>('/api/orders', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-
-  getCustomerMe: (token: string) =>
-    requestJson<{ customer: CustomerProfile; orders: CustomerOrderSummary[] }>('/api/customer/me', {}, token),
 
   // Autenticação Admin
   getAdminAuthStatus: () =>

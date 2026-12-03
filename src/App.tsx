@@ -4,9 +4,7 @@ import { AdminAuthGate } from './components/admin/AdminAuthGate';
 import { AdminDashboardView } from './components/admin/AdminDashboardView';
 import { CartDrawer } from './components/storefront/CartDrawer';
 import { CheckoutModal } from './components/storefront/CheckoutModal';
-import { CustomerAccountModal } from './components/storefront/CustomerAccountModal';
 import { Header } from './components/storefront/Header';
-import { LoginModal } from './components/storefront/LoginModal';
 import { ProductDetailModal } from './components/storefront/ProductDetailModal';
 import { RegionSelectorModal } from './components/storefront/RegionSelectorModal';
 import { StorefrontView } from './components/storefront/StorefrontView';
@@ -15,7 +13,6 @@ import { api } from './services/api';
 import type {
   CartItem,
   Category,
-  CustomerProfile,
   OrderReceipt,
   Product,
   ProductVariant,
@@ -49,19 +46,15 @@ export default function App() {
     window.location.pathname.startsWith('/admin') ? 'admin' : 'store'
   );
 
-  // Sessões mantidas exclusivamente em memória
+  // Sessão administrativa mantida exclusivamente em memória
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminUsername, setAdminUsername] = useState<string>('admin');
-  const [customerToken, setCustomerToken] = useState<string | null>(null);
-  const [customerProfile, setCustomerProfile] = useState<CustomerProfile | null>(null);
 
   // Carrinho & Modais
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
-  const [loginOpen, setLoginOpen] = useState(false);
-  const [accountOpen, setAccountOpen] = useState(false);
   const [detailState, setDetailState] = useState<{ product: Product; variantId?: number } | null>(null);
 
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
@@ -199,22 +192,8 @@ export default function App() {
     setCart((prev) => prev.filter((item) => !(item.productId === productId && item.variantId === variantId)));
   };
 
-  const handleOrderSuccess = (receipt: OrderReceipt) => {
+  const handleOrderSuccess = (_receipt: OrderReceipt) => {
     setCart([]);
-    if (customerProfile) {
-      setCustomerProfile({
-        ...customerProfile,
-        fullName: receipt.customer.fullName,
-        phone: receipt.customer.phone,
-        cep: receipt.customer.cep,
-        street: receipt.customer.street,
-        number: receipt.customer.number,
-        complement: receipt.customer.complement,
-        neighborhood: receipt.customer.neighborhood,
-        city: receipt.customer.city,
-        reference: receipt.customer.reference,
-      });
-    }
     void loadProducts(activeRegionSlug);
   };
 
@@ -223,17 +202,6 @@ export default function App() {
     if (view === 'admin') {
       setRegionModalOpen(false);
     }
-  };
-
-  const handleGlobalLogout = () => {
-    setAdminToken(null);
-    setCustomerToken(null);
-    setCustomerProfile(null);
-    setAccountOpen(false);
-    if (activeView === 'admin') {
-      setActiveView('store');
-    }
-    showToast('Sessão encerrada.', 'info');
   };
 
   const totalCartItems = cart.reduce((acc, item) => acc + item.quantity, 0);
@@ -246,16 +214,10 @@ export default function App() {
         selectedRegion={selectedRegion}
         cartCount={totalCartItems}
         activeView={activeView}
-        isAdminLoggedIn={Boolean(adminToken)}
-        adminUsername={adminUsername}
-        customerUser={customerProfile}
         onNavigateView={navigateView}
         onOpenRegionModal={() => setRegionModalOpen(true)}
         onOpenCart={() => setCartOpen(true)}
         onOpenSupport={() => setSupportOpen(true)}
-        onOpenLogin={() => setLoginOpen(true)}
-        onOpenAccount={() => setAccountOpen(true)}
-        onLogout={handleGlobalLogout}
       />
 
       {activeView === 'store' ? (
@@ -337,8 +299,6 @@ export default function App() {
         isOpen={checkoutOpen}
         items={cart}
         selectedRegion={selectedRegion}
-        customerToken={customerToken}
-        customerProfile={customerProfile}
         onClose={() => setCheckoutOpen(false)}
         onOrderSuccess={handleOrderSuccess}
       />
@@ -349,42 +309,6 @@ export default function App() {
         regions={regions}
         selectedRegion={selectedRegion}
         onClose={() => setSupportOpen(false)}
-      />
-
-      <LoginModal
-        isOpen={loginOpen}
-        logoUrl={settings.logo_url}
-        brandName={settings.brand_name}
-        onClose={() => setLoginOpen(false)}
-        onAdminLogin={(token, username) => {
-          setCustomerToken(null);
-          setCustomerProfile(null);
-          setAdminToken(token);
-          setAdminUsername(username);
-          setLoginOpen(false);
-          navigateView('admin');
-          showToast(`Bem-vindo, ${username}! Painel administrativo liberado.`);
-        }}
-        onCustomerLogin={(token, customer) => {
-          setAdminToken(null);
-          setCustomerToken(token);
-          setCustomerProfile(customer);
-          setLoginOpen(false);
-          showToast(`Bem-vindo(a), ${customer.fullName.split(' ')[0]}!`);
-        }}
-        onOpenAdminSetup={() => {
-          setLoginOpen(false);
-          navigateView('admin');
-        }}
-      />
-
-      <CustomerAccountModal
-        isOpen={accountOpen}
-        token={customerToken}
-        customer={customerProfile}
-        onClose={() => setAccountOpen(false)}
-        onProfileRefreshed={setCustomerProfile}
-        onLogout={handleGlobalLogout}
       />
 
       {/* Feedback visual discreto */}

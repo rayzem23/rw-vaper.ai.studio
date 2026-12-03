@@ -1,15 +1,13 @@
 import { AlertCircle, CheckCircle2, Loader2, MapPin, MessageCircle, Search, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../services/api';
-import type { CartItem, CustomerFormValues, CustomerProfile, OrderReceipt, Region } from '../../types/store';
+import type { CartItem, CustomerFormValues, OrderReceipt, Region } from '../../types/store';
 import { buildWhatsAppUrl, formatCepMask, formatCurrency, formatPhoneMask } from '../../utils/format';
 
 interface CheckoutModalProps {
   isOpen: boolean;
   items: CartItem[];
   selectedRegion: Region | null;
-  customerToken: string | null;
-  customerProfile: CustomerProfile | null;
   onClose: () => void;
   onOrderSuccess: (receipt: OrderReceipt) => void;
 }
@@ -18,8 +16,6 @@ export function CheckoutModal({
   isOpen,
   items,
   selectedRegion,
-  customerToken,
-  customerProfile,
   onClose,
   onOrderSuccess,
 }: CheckoutModalProps) {
@@ -42,20 +38,13 @@ export function CheckoutModal({
   const [receipt, setReceipt] = useState<OrderReceipt | null>(null);
 
   useEffect(() => {
-    if (isOpen && !receipt) {
+    if (isOpen && selectedRegion && !receipt) {
       setForm((prev) => ({
-        fullName: prev.fullName || customerProfile?.fullName || '',
-        phone: prev.phone || customerProfile?.phone || '',
-        cep: prev.cep || customerProfile?.cep || '',
-        street: prev.street || customerProfile?.street || '',
-        number: prev.number || customerProfile?.number || '',
-        complement: prev.complement || customerProfile?.complement || '',
-        neighborhood: prev.neighborhood || customerProfile?.neighborhood || '',
-        city: prev.city || customerProfile?.city || selectedRegion?.name || '',
-        reference: prev.reference || customerProfile?.reference || '',
+        ...prev,
+        city: prev.city || selectedRegion.name,
       }));
     }
-  }, [isOpen, selectedRegion, customerProfile, receipt]);
+  }, [isOpen, selectedRegion, receipt]);
 
   if (!isOpen) return null;
 
@@ -100,20 +89,17 @@ export function CheckoutModal({
 
     setSubmitting(true);
     try {
-      const res = await api.createOrder(
-        {
-          regionSlug: selectedRegion.slug,
-          ageConfirmed,
-          customer: form,
-          notes,
-          items: items.map((i) => ({
-            productId: i.productId,
-            variantId: i.variantId,
-            quantity: i.quantity,
-          })),
-        },
-        customerToken
-      );
+      const res = await api.createOrder({
+        regionSlug: selectedRegion.slug,
+        ageConfirmed,
+        customer: form,
+        notes,
+        items: items.map((i) => ({
+          productId: i.productId,
+          variantId: i.variantId,
+          quantity: i.quantity,
+        })),
+      });
       setReceipt(res.order);
       onOrderSuccess(res.order);
     } catch (err) {

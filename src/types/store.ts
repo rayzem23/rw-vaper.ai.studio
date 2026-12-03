@@ -203,37 +203,3 @@ export interface AuditLogEntry {
   details_json: string;
   created_at: string;
 }
-
-export interface CustomerProfile {
-  id: number;
-  fullName: string;
-  email: string;
-  phone: string;
-  cep: string;
-  street: string;
-  number: string;
-  complement: string;
-  neighborhood: string;
-  city: string;
-  reference: string;
-}
-
-export interface CustomerOrderSummary {
-  id: number;
-  orderCode: string;
-  regionName: string;
-  total: number;
-  status: string;
-  createdAt: string;
-  items: Array<{
-    productName: string;
-    variantName: string;
-    quantity: number;
-    lineTotal: number;
-  }>;
-}
-
-export type UnifiedLoginResponse =
-  | { role: 'admin'; token: string; username: string }
-  | { role: 'customer'; token: string; customer: CustomerProfile };
-

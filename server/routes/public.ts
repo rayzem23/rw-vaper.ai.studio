@@ -1,14 +1,5 @@
 import crypto from 'crypto';
 import { Router } from 'express';
-import {
-  type AuthenticatedRequest,
-  getOptionalCustomerFromRequest,
-  hashPassword,
-  requireCustomer,
-  signAdminToken,
-  signCustomerToken,
-  verifyPassword,
-} from '../auth.ts';
 import { db } from '../db.ts';
 
 export const publicRouter = Router();
@@ -253,248 +244,6 @@ publicRouter.get('/cep/:cep', async (req, res) => {
   }
 });
 
-interface CustomerAccountRow {
-  id: number;
-  full_name: string;
-  email: string;
-  phone: string;
-  cep: string;
-  street: string;
-  number: string;
-  complement: string;
-  neighborhood: string;
-  city: string;
-  reference: string;
-  password_hash: string;
-  salt: string;
-}
-
-function serializeCustomer(row: CustomerAccountRow) {
-  return {
-    id: row.id,
-    fullName: row.full_name,
-    email: row.email,
-    phone: row.phone,
-    cep: row.cep,
-    street: row.street,
-    number: row.number,
-    complement: row.complement,
-    neighborhood: row.neighborhood,
-    city: row.city,
-    reference: row.reference,
-  };
-}
-
-/**
- * Login unificado opcional: reconhece conta administrativa ou conta de cliente.
- */
-publicRouter.post('/auth/login', async (req, res) => {
-  try {
-    const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-    if (!identifier || !password) {
-      res.status(400).json({ error: 'Informe usuário/e-mail e senha.' });
-      return;
-    }
-
-    // 1. Verifica credenciais administrativas configuradas via variável de ambiente
-    const envPassword = process.env.ADMIN_PASSWORD?.trim();
-    if (envPassword && envPassword.length > 0 && identifier.toLowerCase() === 'admin') {
-      const expectedBuf = Buffer.from(envPassword, 'utf8');
-      const providedBuf = Buffer.from(password, 'utf8');
-      const match =
-        expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
-      if (match) {
-        const token = signAdminToken('admin');
-        res.json({ role: 'admin', token, username: 'admin' });
-        return;
-      }
-      res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
-      return;
-    }
-
-    // 2. Verifica conta administrativa cadastrada no banco
-    const adminRow = await db.get<{ id: number; username: string; password_hash: string; salt: string }>(
-      `SELECT id, username, password_hash, salt FROM admin_users WHERE LOWER(username) = LOWER(?)`,
-      [identifier]
-    );
-
-    if (adminRow) {
-      if (!verifyPassword(password, adminRow.password_hash, adminRow.salt)) {
-        res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
-        return;
-      }
-      const token = signAdminToken(adminRow.username);
-      res.json({ role: 'admin', token, username: adminRow.username });
-      return;
-    }
-
-    // 3. Verifica conta opcional de cliente por e-mail
-    const customerRow = await db.get<CustomerAccountRow>(
-      `SELECT id, full_name, email, phone, cep, street, number, complement,
-              neighborhood, city, reference, password_hash, salt
-       FROM customer_accounts
-       WHERE LOWER(email) = LOWER(?)`,
-      [identifier]
-    );
-
-    if (!customerRow || !verifyPassword(password, customerRow.password_hash, customerRow.salt)) {
-      res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
-      return;
-    }
-
-    const token = signCustomerToken(customerRow.id, customerRow.email);
-    res.json({
-      role: 'customer',
-      token,
-      customer: serializeCustomer(customerRow),
-    });
-  } catch (error) {
-    console.error('Erro em /api/auth/login:', error);
-    res.status(500).json({ error: 'Erro ao validar credenciais.' });
-  }
-});
-
-/**
- * Cadastro opcional de conta de cliente para salvar endereço e acompanhar pedidos.
- */
-publicRouter.post('/auth/register', async (req, res) => {
-  const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-  if (fullName.length < 3 || fullName.length > 120) {
-    res.status(400).json({ error: 'Informe seu nome completo (mínimo 3 caracteres).' });
-    return;
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 160) {
-    res.status(400).json({ error: 'Informe um e-mail válido.' });
-    return;
-  }
-  if (password.length < 6 || password.length > 100) {
-    res.status(400).json({ error: 'A senha deve ter no mínimo 6 caracteres.' });
-    return;
-  }
-
-  try {
-    const existing = await db.get<{ id: number }>(
-      `SELECT id FROM customer_accounts WHERE LOWER(email) = LOWER(?)`,
-      [email]
-    );
-    if (existing) {
-      res.status(409).json({ error: 'Já existe uma conta cadastrada com este e-mail.' });
-      return;
-    }
-
-    const { hash, salt } = hashPassword(password);
-    const info = await db.run(
-      `INSERT INTO customer_accounts (full_name, email, phone, password_hash, salt)
-       VALUES (?, ?, ?, ?, ?)`,
-      [fullName, email, phone, hash, salt]
-    );
-
-    const customerId = info.lastInsertRowid;
-    const created = await db.get<CustomerAccountRow>(
-      `SELECT id, full_name, email, phone, cep, street, number, complement,
-              neighborhood, city, reference, password_hash, salt
-       FROM customer_accounts WHERE id = ?`,
-      [customerId]
-    );
-
-    if (!created) {
-      res.status(500).json({ error: 'Não foi possível recuperar a conta criada.' });
-      return;
-    }
-
-    const token = signCustomerToken(customerId, created.email);
-    res.status(201).json({
-      role: 'customer',
-      token,
-      customer: serializeCustomer(created),
-    });
-  } catch (error) {
-    console.error('Erro ao cadastrar cliente:', error);
-    res.status(500).json({ error: 'Não foi possível criar sua conta agora.' });
-  }
-});
-
-/**
- * Retorna perfil e histórico de pedidos do cliente autenticado.
- */
-publicRouter.get('/customer/me', requireCustomer, async (req: AuthenticatedRequest, res) => {
-  try {
-    const customerId = req.customerUser?.customerId;
-    if (!customerId) {
-      res.status(401).json({ error: 'Sessão inválida.' });
-      return;
-    }
-
-    const customerRow = await db.get<CustomerAccountRow>(
-      `SELECT id, full_name, email, phone, cep, street, number, complement,
-              neighborhood, city, reference, password_hash, salt
-       FROM customer_accounts WHERE id = ?`,
-      [customerId]
-    );
-
-    if (!customerRow) {
-      res.status(404).json({ error: 'Conta não encontrada.' });
-      return;
-    }
-
-    const orders = await db.all<{
-      id: number;
-      order_code: string;
-      region_name: string;
-      total: number;
-      status: string;
-      created_at: string;
-    }>(
-      `SELECT id, order_code, region_name, total, status, created_at
-       FROM orders
-       WHERE customer_account_id = ?
-       ORDER BY id DESC
-       LIMIT 30`,
-      [customerId]
-    );
-
-    const mappedOrders = await Promise.all(
-      orders.map(async (order) => {
-        const items = await db.all<{
-          product_name: string;
-          variant_name: string;
-          quantity: number;
-          line_total: number;
-        }>(`SELECT product_name, variant_name, quantity, line_total FROM order_items WHERE order_id = ?`, [order.id]);
-
-        return {
-          id: order.id,
-          orderCode: order.order_code,
-          regionName: order.region_name,
-          total: order.total,
-          status: order.status,
-          createdAt: order.created_at,
-          items: items.map((item) => ({
-            productName: item.product_name,
-            variantName: item.variant_name,
-            quantity: item.quantity,
-            lineTotal: item.line_total,
-          })),
-        };
-      })
-    );
-
-    res.json({
-      customer: serializeCustomer(customerRow),
-      orders: mappedOrders,
-    });
-  } catch (error) {
-    console.error('Erro em /api/customer/me:', error);
-    res.status(500).json({ error: 'Erro ao carregar dados da conta.' });
-  }
-});
-
 interface CreateOrderBody {
   regionSlug?: unknown;
   ageConfirmed?: unknown;
@@ -522,8 +271,6 @@ interface CreateOrderBody {
  */
 publicRouter.post('/orders', async (req, res) => {
   try {
-    const authCustomer = getOptionalCustomerFromRequest(req);
-    const customerAccountId = authCustomer?.customerId ?? null;
     const body = req.body as CreateOrderBody;
 
     if (!body || typeof body !== 'object') {
@@ -687,14 +434,13 @@ publicRouter.post('/orders', async (req, res) => {
       const orderCode = `RW-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       const orderRes = await tx.run(
         `INSERT INTO orders (
-           order_code, customer_id, customer_account_id, region_id, region_name, customer_name, customer_phone,
+           order_code, customer_id, region_id, region_name, customer_name, customer_phone,
            cep, street, number, complement, neighborhood, city, reference,
            subtotal, delivery_fee, total, status, notes, age_confirmed
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Recebido', ?, 1)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Recebido', ?, 1)`,
         [
           orderCode,
           customerId,
-          customerAccountId,
           region.id,
           region.name,
           fullName,
@@ -713,16 +459,6 @@ publicRouter.post('/orders', async (req, res) => {
         ]
       );
       const orderId = orderRes.lastInsertRowid;
-
-      if (customerAccountId) {
-        await tx.run(
-          `UPDATE customer_accounts
-           SET full_name = ?, phone = ?, cep = ?, street = ?, number = ?,
-               complement = ?, neighborhood = ?, city = ?, reference = ?
-           WHERE id = ?`,
-          [fullName, phone, formattedCep, street, number, complement, neighborhood, city, reference, customerAccountId]
-        );
-      }
 
       for (const item of verifiedItems) {
         await tx.run(
