@@ -77,11 +77,21 @@ export function Header({
           >
             Atendimento
           </button>
+          <button
+            type="button"
+            onClick={() => onNavigateView(activeView === 'admin' ? 'store' : 'admin')}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+              activeView === 'admin' ? 'font-semibold text-[#DC2626]' : 'hover:text-white'
+            }`}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            <span>Painel Admin</span>
+          </button>
           {activeView === 'admin' && (
             <button
               type="button"
               onClick={() => onNavigateView('store')}
-              className="whitespace-nowrap shrink-0 font-semibold text-[#DC2626] transition-colors hover:text-white"
+              className="whitespace-nowrap shrink-0 font-medium text-[#FAFAFA] transition-colors hover:text-[#DC2626]"
             >
               Voltar à Loja
             </button>
@@ -155,19 +165,19 @@ export function Header({
             >
               Atendimento
             </button>
-            {activeView === 'admin' && (
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onNavigateView('store');
-                }}
-                className="flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium text-[#DC2626] hover:bg-white/5"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                <span>Voltar à Loja</span>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onNavigateView(activeView === 'admin' ? 'store' : 'admin');
+              }}
+              className={`flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium hover:bg-white/5 ${
+                activeView === 'admin' ? 'text-[#DC2626]' : 'text-[#FAFAFA]'
+              }`}
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>{activeView === 'admin' ? 'Voltar à Loja' : 'Painel Admin'}</span>
+            </button>
           </div>
         </div>
       )}
