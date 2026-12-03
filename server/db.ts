@@ -1,24 +1,211 @@
-import Database from 'better-sqlite3';
+import type { Client, InValue } from '@libsql/client/web';
+import type BetterSqlite3 from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+export interface DbRunResult {
+  lastInsertRowid: number;
+  changes: number;
 }
 
-const DB_PATH = path.join(DATA_DIR, 'rwvaper.db');
+export interface DbExecutor {
+  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  run(sql: string, params?: unknown[]): Promise<DbRunResult>;
+}
 
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+export interface DbAdapter extends DbExecutor {
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
+}
+
+export class DatabaseConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DatabaseConfigError';
+  }
+}
+
+function normalizeParam(value: unknown): InValue {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number' || typeof value === 'string' || typeof value === 'bigint') return value;
+  if (value instanceof Uint8Array) return value;
+  return String(value);
+}
+
+function normalizeParams(params: unknown[] = []): InValue[] {
+  return params.map(normalizeParam);
+}
+
+function normalizeRow<T>(row: Record<string, unknown> | undefined): T | undefined {
+  if (!row) return undefined;
+  return { ...row } as unknown as T;
+}
+
+let adapterPromise: Promise<DbAdapter> | null = null;
+let initPromise: Promise<void> | null = null;
+let localTxQueue: Promise<unknown> = Promise.resolve();
+
+async function createTursoAdapter(url: string, authToken?: string): Promise<DbAdapter> {
+  const { createClient } = await import('@libsql/client/web');
+  const client: Client = createClient({
+    url,
+    authToken: authToken || undefined,
+  });
+
+  const makeExecutor = (runner: Pick<Client, 'execute'>): DbExecutor => ({
+    async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+      const res = await runner.execute({ sql, args: normalizeParams(params) });
+      return normalizeRow<T>(res.rows[0] as unknown as Record<string, unknown> | undefined);
+    },
+    async all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+      const res = await runner.execute({ sql, args: normalizeParams(params) });
+      return res.rows.map((row) => ({ ...(row as unknown as Record<string, unknown>) }) as unknown as T);
+    },
+    async run(sql: string, params: unknown[] = []): Promise<DbRunResult> {
+      const res = await runner.execute({ sql, args: normalizeParams(params) });
+      return {
+        lastInsertRowid: Number(res.lastInsertRowid ?? 0),
+        changes: Number(res.rowsAffected ?? 0),
+      };
+    },
+  });
+
+  const baseExec = makeExecutor(client);
+
+  return {
+    ...baseExec,
+    async exec(sql: string): Promise<void> {
+      await client.executeMultiple(sql);
+    },
+    async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+      const tx = await client.transaction('write');
+      try {
+        const result = await fn(makeExecutor(tx));
+        await tx.commit();
+        return result;
+      } catch (err) {
+        try {
+          await tx.rollback();
+        } catch {
+          // Ignora falha de rollback caso a transação já tenha sido encerrada
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+async function createLocalSqliteAdapter(): Promise<DbAdapter> {
+  const { default: Database } = await import('better-sqlite3');
+  const dataDir = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const dbPath = path.join(dataDir, 'rwvaper.db');
+  const sqlite: BetterSqlite3.Database = new Database(dbPath);
+  sqlite.pragma('journal_mode = WAL');
+  sqlite.pragma('foreign_keys = ON');
+
+  const execImpl: DbExecutor = {
+    async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+      return sqlite.prepare(sql).get(...normalizeParams(params)) as T | undefined;
+    },
+    async all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+      return sqlite.prepare(sql).all(...normalizeParams(params)) as T[];
+    },
+    async run(sql: string, params: unknown[] = []): Promise<DbRunResult> {
+      const res = sqlite.prepare(sql).run(...normalizeParams(params));
+      return {
+        lastInsertRowid: Number(res.lastInsertRowid ?? 0),
+        changes: Number(res.changes ?? 0),
+      };
+    },
+  };
+
+  return {
+    ...execImpl,
+    async exec(sql: string): Promise<void> {
+      sqlite.exec(sql);
+    },
+    async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+      const runTx = async () => {
+        sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          const result = await fn(execImpl);
+          sqlite.exec('COMMIT');
+          return result;
+        } catch (err) {
+          try {
+            sqlite.exec('ROLLBACK');
+          } catch {
+            // Ignora caso já tenha sido revertida
+          }
+          throw err;
+        }
+      };
+
+      const next = localTxQueue.then(runTx, runTx);
+      localTxQueue = next.catch(() => {});
+      return next;
+    },
+  };
+}
+
+async function getAdapter(): Promise<DbAdapter> {
+  if (!adapterPromise) {
+    adapterPromise = (async () => {
+      const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+      const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+      if (tursoUrl) {
+        return createTursoAdapter(tursoUrl, tursoToken);
+      }
+
+      if (process.env.VERCEL) {
+        throw new DatabaseConfigError(
+          'Banco de dados não configurado na Vercel. Defina TURSO_DATABASE_URL e TURSO_AUTH_TOKEN nas variáveis de ambiente do projeto.'
+        );
+      }
+
+      return createLocalSqliteAdapter();
+    })().catch((err) => {
+      adapterPromise = null;
+      throw err;
+    });
+  }
+  return adapterPromise;
+}
+
+export const db: DbAdapter = {
+  async get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined> {
+    const adapter = await getAdapter();
+    return adapter.get<T>(sql, params);
+  },
+  async all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
+    const adapter = await getAdapter();
+    return adapter.all<T>(sql, params);
+  },
+  async run(sql: string, params?: unknown[]): Promise<DbRunResult> {
+    const adapter = await getAdapter();
+    return adapter.run(sql, params);
+  },
+  async exec(sql: string): Promise<void> {
+    const adapter = await getAdapter();
+    return adapter.exec(sql);
+  },
+  async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+    const adapter = await getAdapter();
+    return adapter.transaction(fn);
+  },
+};
 
 /**
- * Inicializa as tabelas do banco SQLite e popula os dados iniciais
- * caso o banco esteja vazio na primeira execução.
+ * Inicializa as tabelas do banco e popula os dados iniciais na primeira execução.
  */
-export function initDatabase(): void {
-  db.exec(`
+export async function initDatabase(): Promise<void> {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS store_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
@@ -33,7 +220,7 @@ export function initDatabase(): void {
       is_active INTEGER NOT NULL DEFAULT 1,
       delivery_fee REAL NOT NULL DEFAULT 0,
       delivery_time TEXT NOT NULL DEFAULT '40-60 min',
-      whatsapp TEXT NOT NULL DEFAULT '5581999999999',
+      whatsapp TEXT NOT NULL DEFAULT '5581996865231',
       pickup_info TEXT NOT NULL DEFAULT 'Entrega rápida via motoboy na região',
       notice TEXT NOT NULL DEFAULT ''
     );
@@ -99,10 +286,28 @@ export function initDatabase(): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS customer_accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      phone TEXT NOT NULL DEFAULT '',
+      cep TEXT NOT NULL DEFAULT '',
+      street TEXT NOT NULL DEFAULT '',
+      number TEXT NOT NULL DEFAULT '',
+      complement TEXT NOT NULL DEFAULT '',
+      neighborhood TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      reference TEXT NOT NULL DEFAULT '',
+      password_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS orders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       order_code TEXT NOT NULL UNIQUE,
       customer_id INTEGER NOT NULL,
+      customer_account_id INTEGER,
       region_id INTEGER NOT NULL,
       region_name TEXT NOT NULL,
       customer_name TEXT NOT NULL,
@@ -146,23 +351,6 @@ export function initDatabase(): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
-    CREATE TABLE IF NOT EXISTS customer_accounts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      full_name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      phone TEXT NOT NULL DEFAULT '',
-      cep TEXT NOT NULL DEFAULT '',
-      street TEXT NOT NULL DEFAULT '',
-      number TEXT NOT NULL DEFAULT '',
-      complement TEXT NOT NULL DEFAULT '',
-      neighborhood TEXT NOT NULL DEFAULT '',
-      city TEXT NOT NULL DEFAULT '',
-      reference TEXT NOT NULL DEFAULT '',
-      password_hash TEXT NOT NULL,
-      salt TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
     CREATE TABLE IF NOT EXISTS admin_audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       admin_username TEXT NOT NULL,
@@ -175,107 +363,112 @@ export function initDatabase(): void {
     );
   `);
 
-  const orderColumns = db.prepare(`PRAGMA table_info(orders)`).all() as Array<{ name: string }>;
+  const orderColumns = await db.all<{ name: string }>(`PRAGMA table_info(orders)`);
   if (!orderColumns.some((col) => col.name === 'customer_account_id')) {
-    db.exec(`ALTER TABLE orders ADD COLUMN customer_account_id INTEGER`);
+    await db.exec(`ALTER TABLE orders ADD COLUMN customer_account_id INTEGER`);
   }
 
-  seedInitialData();
+  await seedInitialData();
+}
+
+export async function ensureDatabaseInitialized(): Promise<void> {
+  if (!initPromise) {
+    initPromise = initDatabase().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  await initPromise;
 }
 
 /**
  * Registra uma ação no histórico administrativo.
  */
-export function recordAuditLog(
+export async function recordAuditLog(
   adminUsername: string,
   action: string,
   entityType: string,
   entityId: number | null,
   summary: string,
-  details: Record<string, unknown> = {}
-): void {
-  db.prepare(
+  details: Record<string, unknown> = {},
+  executor: DbExecutor = db
+): Promise<void> {
+  await executor.run(
     `INSERT INTO admin_audit_logs (admin_username, action, entity_type, entity_id, summary, details_json)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(adminUsername, action, entityType, entityId, summary, JSON.stringify(details));
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [adminUsername, action, entityType, entityId, summary, JSON.stringify(details)]
+  );
 }
 
-function seedInitialData(): void {
-  const settingsCount = db.prepare(`SELECT COUNT(*) as c FROM store_settings`).get() as { c: number };
+async function seedInitialData(): Promise<void> {
+  const settingsCount = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM store_settings`)) ?? { c: 0 };
   if (settingsCount.c === 0) {
-    const insertSetting = db.prepare(`INSERT INTO store_settings (key, value) VALUES (?, ?)`);
-    insertSetting.run('brand_name', 'RW VAPER');
-    insertSetting.run('logo_url', '/assets/aistudio/Logo_RW_Vaper_em_Vermelho_Met_lico_b43d7a54.png');
-    insertSetting.run('instagram_handle', '@RW.VAPERS');
-    insertSetting.run('support_whatsapp', '5581996865231');
-    insertSetting.run(
+    const insertSettingSql = `INSERT INTO store_settings (key, value) VALUES (?, ?)`;
+    await db.run(insertSettingSql, ['brand_name', 'RW VAPER']);
+    await db.run(insertSettingSql, ['logo_url', '/assets/aistudio/Logo_RW_Vaper_em_Vermelho_Met_lico_b43d7a54.png']);
+    await db.run(insertSettingSql, ['instagram_handle', '@RW.VAPERS']);
+    await db.run(insertSettingSql, ['support_whatsapp', '5581996865231']);
+    await db.run(insertSettingSql, [
       'legal_notice',
-      'Comercialização exclusiva para maiores de 18 anos, respeitando a disponibilidade regional e as exigências legais aplicáveis.'
-    );
+      'Comercialização exclusiva para maiores de 18 anos, respeitando a disponibilidade regional e as exigências legais aplicáveis.',
+    ]);
   } else {
-    db.prepare(
-      `UPDATE store_settings SET value = 'RW VAPER' WHERE key = 'brand_name'`
-    ).run();
-    db.prepare(
+    await db.run(`UPDATE store_settings SET value = 'RW VAPER' WHERE key = 'brand_name'`);
+    await db.run(
       `UPDATE store_settings SET value = '5581996865231' WHERE key = 'support_whatsapp' AND value IN ('5581999999999', '')`
-    ).run();
-    db.prepare(
+    );
+    await db.run(
       `UPDATE store_settings SET value = '/assets/aistudio/Logo_RW_Vaper_em_Vermelho_Met_lico_b43d7a54.png' WHERE key = 'logo_url'`
-    ).run();
+    );
   }
 
-  const regionCount = db.prepare(`SELECT COUNT(*) as c FROM regions`).get() as { c: number };
+  const regionCount = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM regions`)) ?? { c: 0 };
   if (regionCount.c === 0) {
-    const insertRegion = db.prepare(
+    await db.run(
       `INSERT INTO regions (slug, name, state, is_active, delivery_fee, delivery_time, whatsapp, pickup_info, notice)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    insertRegion.run(
-      'pernambuco',
-      'Pernambuco - PE',
-      'PE',
-      1,
-      0,
-      'Entrega em todo PE',
-      '5581996865231',
-      'Atendimento e envio para Pernambuco - PE',
-      'Atendimento diário em Pernambuco - PE após confirmação.'
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        'pernambuco',
+        'Pernambuco - PE',
+        'PE',
+        1,
+        0,
+        'Entrega em todo PE',
+        '5581996865231',
+        'Atendimento e envio para Pernambuco - PE',
+        'Atendimento diário em Pernambuco - PE após confirmação.',
+      ]
     );
   } else {
-    const migrateTx = db.transaction(() => {
-      const existingPe = db.prepare(`SELECT id FROM regions WHERE slug = 'pernambuco'`).get() as
-        | { id: number }
-        | undefined;
-      const existingRecife = db.prepare(`SELECT id FROM regions WHERE slug = 'recife'`).get() as
-        | { id: number }
-        | undefined;
-      const existingGravata = db.prepare(`SELECT id FROM regions WHERE slug = 'gravata'`).get() as
-        | { id: number }
-        | undefined;
+    await db.transaction(async (tx) => {
+      const existingPe = await tx.get<{ id: number }>(`SELECT id FROM regions WHERE slug = 'pernambuco'`);
+      const existingRecife = await tx.get<{ id: number }>(`SELECT id FROM regions WHERE slug = 'recife'`);
+      const existingGravata = await tx.get<{ id: number }>(`SELECT id FROM regions WHERE slug = 'gravata'`);
 
       if (!existingPe && existingRecife) {
         if (existingGravata) {
-          const gravataStocks = db
-            .prepare(`SELECT variant_id, quantity FROM regional_stock WHERE region_id = ?`)
-            .all(existingGravata.id) as Array<{ variant_id: number; quantity: number }>;
-          const updateRecifeStock = db.prepare(
-            `UPDATE regional_stock
-             SET quantity = MAX(quantity, ?),
-                 is_available = CASE WHEN MAX(quantity, ?) > 0 THEN 1 ELSE is_available END
-             WHERE region_id = ? AND variant_id = ?`
+          const gravataStocks = await tx.all<{ variant_id: number; quantity: number }>(
+            `SELECT variant_id, quantity FROM regional_stock WHERE region_id = ?`,
+            [existingGravata.id]
           );
           for (const gs of gravataStocks) {
-            updateRecifeStock.run(gs.quantity, gs.quantity, existingRecife.id, gs.variant_id);
+            await tx.run(
+              `UPDATE regional_stock
+               SET quantity = MAX(quantity, ?),
+                   is_available = CASE WHEN MAX(quantity, ?) > 0 THEN 1 ELSE is_available END
+               WHERE region_id = ? AND variant_id = ?`,
+              [gs.quantity, gs.quantity, existingRecife.id, gs.variant_id]
+            );
           }
-          db.prepare(`DELETE FROM regional_stock WHERE region_id = ?`).run(existingGravata.id);
-          db.prepare(`UPDATE orders SET region_id = ?, region_name = 'Pernambuco - PE' WHERE region_id = ?`).run(
+          await tx.run(`DELETE FROM regional_stock WHERE region_id = ?`, [existingGravata.id]);
+          await tx.run(`UPDATE orders SET region_id = ?, region_name = 'Pernambuco - PE' WHERE region_id = ?`, [
             existingRecife.id,
-            existingGravata.id
-          );
-          db.prepare(`DELETE FROM regions WHERE id = ?`).run(existingGravata.id);
+            existingGravata.id,
+          ]);
+          await tx.run(`DELETE FROM regions WHERE id = ?`, [existingGravata.id]);
         }
 
-        db.prepare(
+        await tx.run(
           `UPDATE regions
            SET slug = 'pernambuco',
                name = 'Pernambuco - PE',
@@ -284,45 +477,63 @@ function seedInitialData(): void {
                delivery_time = 'Entrega em todo PE',
                pickup_info = 'Atendimento e envio para Pernambuco - PE',
                notice = 'Atendimento diário em Pernambuco - PE após confirmação.'
-           WHERE id = ?`
-        ).run(existingRecife.id);
+           WHERE id = ?`,
+          [existingRecife.id]
+        );
       } else if (existingGravata) {
-        db.prepare(`DELETE FROM regional_stock WHERE region_id = ?`).run(existingGravata.id);
-        db.prepare(`DELETE FROM regions WHERE id = ?`).run(existingGravata.id);
+        await tx.run(`DELETE FROM regional_stock WHERE region_id = ?`, [existingGravata.id]);
+        await tx.run(`DELETE FROM regions WHERE id = ?`, [existingGravata.id]);
       }
 
-      db.prepare(
+      await tx.run(
         `UPDATE regions
          SET name = 'Pernambuco - PE',
              pickup_info = 'Atendimento e envio para Pernambuco - PE',
              notice = 'Atendimento diário em Pernambuco - PE após confirmação.',
              delivery_fee = 0
          WHERE slug = 'pernambuco'`
-      ).run();
-      db.prepare(
+      );
+      await tx.run(
         `UPDATE regions SET whatsapp = '5581996865231' WHERE whatsapp IN ('5581999999999', '5581988888888', '')`
-      ).run();
+      );
     });
-    migrateTx();
   }
 
-  const catCount = db.prepare(`SELECT COUNT(*) as c FROM categories`).get() as { c: number };
+  const catCount = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM categories`)) ?? { c: 0 };
   if (catCount.c === 0) {
-    const insertCat = db.prepare(
-      `INSERT INTO categories (name, slug, description, display_order, is_active) VALUES (?, ?, ?, ?, 1)`
-    );
-    insertCat.run('Ignite Series', 'ignite-series', 'Linha completa Ignite de alta performance e design ultra slim.', 1);
-    insertCat.run('Elf Bar', 'elf-bar', 'Dispositivos Elf Bar com controle de bateria e sabores clássicos.', 2);
-    insertCat.run('Waka Edition', 'waka-edition', 'Modelos Waka com fluxo de ar ajustável e longa duração.', 3);
-    insertCat.run('Edições Especiais', 'edicoes-especiais', 'Black Sheep, Extreme Bar, Maskking e linhas exclusivas.', 4);
+    const insertCatSql = `INSERT INTO categories (name, slug, description, display_order, is_active) VALUES (?, ?, ?, ?, 1)`;
+    await db.run(insertCatSql, [
+      'Ignite Series',
+      'ignite-series',
+      'Linha completa Ignite de alta performance e design ultra slim.',
+      1,
+    ]);
+    await db.run(insertCatSql, [
+      'Elf Bar',
+      'elf-bar',
+      'Dispositivos Elf Bar com controle de bateria e sabores clássicos.',
+      2,
+    ]);
+    await db.run(insertCatSql, [
+      'Waka Edition',
+      'waka-edition',
+      'Modelos Waka com fluxo de ar ajustável e longa duração.',
+      3,
+    ]);
+    await db.run(insertCatSql, [
+      'Edições Especiais',
+      'edicoes-especiais',
+      'Black Sheep, Extreme Bar, Maskking e linhas exclusivas.',
+      4,
+    ]);
   }
 
-  const prodCount = db.prepare(`SELECT COUNT(*) as c FROM products`).get() as { c: number };
+  const prodCount = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM products`)) ?? { c: 0 };
   if (prodCount.c === 0) {
-    const cats = db.prepare(`SELECT id, slug FROM categories`).all() as Array<{ id: number; slug: string }>;
+    const cats = await db.all<{ id: number; slug: string }>(`SELECT id, slug FROM categories`);
     const catBySlug = Object.fromEntries(cats.map((c) => [c.slug, c.id]));
 
-    const regions = db.prepare(`SELECT id, slug FROM regions`).all() as Array<{ id: number; slug: string }>;
+    const regions = await db.all<{ id: number; slug: string }>(`SELECT id, slug FROM regions`);
     const peRegionId = regions.find((r) => r.slug === 'pernambuco')?.id ?? regions[0]?.id ?? 1;
 
     interface SeedProduct {
@@ -599,51 +810,39 @@ function seedInitialData(): void {
       },
     ];
 
-    const insertProduct = db.prepare(
-      `INSERT INTO products (category_id, name, slug, description, price, image_url, is_featured, is_active, low_stock_threshold)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-    );
-    const insertVariant = db.prepare(
-      `INSERT INTO product_variants (product_id, name, sku, is_active) VALUES (?, ?, ?, 1)`
-    );
-    const insertStock = db.prepare(
-      `INSERT INTO regional_stock (region_id, product_id, variant_id, quantity, is_available) VALUES (?, ?, ?, ?, ?)`
-    );
-
-    const tx = db.transaction(() => {
+    await db.transaction(async (tx) => {
       for (const item of catalog) {
         const catId = catBySlug[item.categorySlug];
-        const prodResult = insertProduct.run(
-          catId,
-          item.name,
-          item.slug,
-          item.description,
-          item.price,
-          item.imageUrl,
-          item.isFeatured,
-          item.lowThreshold
+        const prodResult = await tx.run(
+          `INSERT INTO products (category_id, name, slug, description, price, image_url, is_featured, is_active, low_stock_threshold)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          [catId, item.name, item.slug, item.description, item.price, item.imageUrl, item.isFeatured, item.lowThreshold]
         );
-        const productId = Number(prodResult.lastInsertRowid);
+        const productId = prodResult.lastInsertRowid;
 
         for (const variant of item.variants) {
-          const varResult = insertVariant.run(productId, variant.name, variant.sku);
-          const variantId = Number(varResult.lastInsertRowid);
-
+          const varResult = await tx.run(
+            `INSERT INTO product_variants (product_id, name, sku, is_active) VALUES (?, ?, ?, 1)`,
+            [productId, variant.name, variant.sku]
+          );
+          const variantId = varResult.lastInsertRowid;
           const totalQty = Math.max(variant.recifeQty, variant.gravataQty);
-          insertStock.run(peRegionId, productId, variantId, totalQty, totalQty > 0 ? 1 : 0);
+          await tx.run(
+            `INSERT INTO regional_stock (region_id, product_id, variant_id, quantity, is_available) VALUES (?, ?, ?, ?, ?)`,
+            [peRegionId, productId, variantId, totalQty, totalQty > 0 ? 1 : 0]
+          );
         }
       }
 
-      recordAuditLog(
+      await recordAuditLog(
         'Sistema',
         'SYSTEM_INIT',
         'catalog',
         null,
         'Catálogo inicial RW VAPER populado com 18 produtos para Pernambuco - PE.',
-        { totalProducts: catalog.length, regions: ['pernambuco'] }
+        { totalProducts: catalog.length, regions: ['pernambuco'] },
+        tx
       );
     });
-
-    tx();
   }
 }

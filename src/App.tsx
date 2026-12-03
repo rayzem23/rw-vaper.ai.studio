@@ -11,7 +11,6 @@ import { ProductDetailModal } from './components/storefront/ProductDetailModal';
 import { RegionSelectorModal } from './components/storefront/RegionSelectorModal';
 import { StorefrontView } from './components/storefront/StorefrontView';
 import { SupportDrawer } from './components/storefront/SupportDrawer';
-import { FALLBACK_CATEGORIES, FALLBACK_REGIONS } from './data/fallbackCatalog';
 import { api } from './services/api';
 import type {
   CartItem,
@@ -35,8 +34,10 @@ const DEFAULT_SETTINGS: StoreSettings = {
 
 export default function App() {
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
-  const [regions, setRegions] = useState<Region[]>(FALLBACK_REGIONS);
-  const [categories, setCategories] = useState<Category[]>(FALLBACK_CATEGORIES);
+  const [regions, setRegions] = useState<Region[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [bootstrapLoading, setBootstrapLoading] = useState<boolean>(true);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
 
   const [selectedRegionSlug, setSelectedRegionSlug] = useState<string | null>(null);
   const [regionModalOpen, setRegionModalOpen] = useState<boolean>(true);
@@ -71,13 +72,19 @@ export default function App() {
   }, []);
 
   const loadBootstrap = useCallback(async () => {
+    setBootstrapLoading(true);
+    setBootstrapError(null);
     try {
       const data = await api.getBootstrap();
       setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
       setRegions(data.regions);
       setCategories(data.categories);
     } catch (err) {
+      const message = err instanceof Error ? err.message : 'Não foi possível conectar ao servidor da loja.';
       console.error('Erro ao carregar bootstrap:', err);
+      setBootstrapError(message);
+    } finally {
+      setBootstrapLoading(false);
     }
   }, []);
 
@@ -293,12 +300,15 @@ export default function App() {
       <RegionSelectorModal
         isOpen={activeView === 'store' && regionModalOpen}
         canClose={selectedRegionSlug !== null}
+        loading={bootstrapLoading}
+        error={bootstrapError}
         logoUrl={settings.logo_url}
         brandName={settings.brand_name}
         legalNotice={settings.legal_notice}
         regions={regions}
         selectedRegionSlug={selectedRegionSlug}
         onSelectRegion={handleSelectRegion}
+        onRetry={() => void loadBootstrap()}
         onClose={() => setRegionModalOpen(false)}
       />
 

@@ -1,3 +1,4 @@
+import { put } from '@vercel/blob';
 import crypto from 'crypto';
 import { Router } from 'express';
 import fs from 'fs';
@@ -16,9 +17,6 @@ import { db, recordAuditLog } from '../db.ts';
 export const adminRouter = Router();
 
 const UPLOAD_DIR = path.resolve(process.cwd(), 'public', 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-}
 
 const ALLOWED_MIME: Record<string, string> = {
   'image/png': '.png',
@@ -27,20 +25,9 @@ const ALLOWED_MIME: Record<string, string> = {
   'image/webp': '.webp',
 };
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, UPLOAD_DIR);
-  },
-  filename: (_req, file, cb) => {
-    const ext = ALLOWED_MIME[file.mimetype] || '.png';
-    const uniqueName = `prod_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-    cb(null, uniqueName);
-  },
-});
-
 const upload = multer({
-  storage,
-  limits: { fileSize: 5 * 1024 * 1024 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (ALLOWED_MIME[file.mimetype]) {
       cb(null, true);
@@ -62,47 +49,59 @@ function slugify(value: string): string {
 /**
  * Estado da autenticação administrativa (primeiro acesso vs login normal).
  */
-adminRouter.get('/auth/status', (_req, res) => {
-  res.json(getAdminAuthStatus());
+adminRouter.get('/auth/status', async (_req, res) => {
+  try {
+    res.json(await getAdminAuthStatus());
+  } catch (error) {
+    console.error('Erro em /api/admin/auth/status:', error);
+    res.status(500).json({ error: 'Erro ao verificar estado da autenticação.' });
+  }
 });
 
 /**
  * Cadastro inicial da conta administrativa (bloqueado após primeira conta ou ADMIN_PASSWORD).
  */
-adminRouter.post('/auth/setup', (req, res) => {
-  const status = getAdminAuthStatus();
-  if (!status.needsSetup) {
-    res.status(403).json({ error: 'A conta administrativa já está configurada.' });
-    return;
-  }
-
-  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : 'admin';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-
-  if (username.length < 3 || username.length > 40) {
-    res.status(400).json({ error: 'O usuário deve ter entre 3 e 40 caracteres.' });
-    return;
-  }
-  if (password.length < 6 || password.length > 100) {
-    res.status(400).json({ error: 'A senha deve ter no mínimo 6 caracteres.' });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(password);
+adminRouter.post('/auth/setup', async (req, res) => {
   try {
-    const tx = db.transaction(() => {
-      const existing = db.prepare(`SELECT COUNT(*) as c FROM admin_users`).get() as { c: number };
+    const status = await getAdminAuthStatus();
+    if (!status.needsSetup) {
+      res.status(403).json({ error: 'A conta administrativa já está configurada.' });
+      return;
+    }
+
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : 'admin';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (username.length < 3 || username.length > 40) {
+      res.status(400).json({ error: 'O usuário deve ter entre 3 e 40 caracteres.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 100) {
+      res.status(400).json({ error: 'A senha deve ter no mínimo 6 caracteres.' });
+      return;
+    }
+
+    const { hash, salt } = hashPassword(password);
+    await db.transaction(async (tx) => {
+      const existing = (await tx.get<{ c: number }>(`SELECT COUNT(*) as c FROM admin_users`)) ?? { c: 0 };
       if (existing.c > 0) {
         throw new Error('ALREADY_CLAIMED');
       }
-      db.prepare(`INSERT INTO admin_users (username, password_hash, salt) VALUES (?, ?, ?)`).run(
+      await tx.run(`INSERT INTO admin_users (username, password_hash, salt) VALUES (?, ?, ?)`, [
         username,
         hash,
-        salt
+        salt,
+      ]);
+      await recordAuditLog(
+        username,
+        'CREATE',
+        'admin_user',
+        null,
+        `Conta administrativa inicial "${username}" configurada.`,
+        {},
+        tx
       );
-      recordAuditLog(username, 'CREATE', 'admin_user', null, `Conta administrativa inicial "${username}" configurada.`);
     });
-    tx();
 
     const token = signAdminToken(username);
     res.status(201).json({ token, username });
@@ -111,6 +110,7 @@ adminRouter.post('/auth/setup', (req, res) => {
       res.status(403).json({ error: 'A conta administrativa já foi configurada.' });
       return;
     }
+    console.error('Erro em /api/admin/auth/setup:', err);
     res.status(500).json({ error: 'Erro ao configurar acesso administrativo.' });
   }
 });
@@ -118,44 +118,48 @@ adminRouter.post('/auth/setup', (req, res) => {
 /**
  * Login administrativo com validação segura no servidor.
  */
-adminRouter.post('/auth/login', (req, res) => {
-  const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+adminRouter.post('/auth/login', async (req, res) => {
+  try {
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  if (!password) {
-    res.status(400).json({ error: 'Informe a senha de acesso.' });
-    return;
-  }
-
-  const envPassword = process.env.ADMIN_PASSWORD?.trim();
-  if (envPassword && envPassword.length > 0) {
-    const expectedBuf = Buffer.from(envPassword, 'utf8');
-    const providedBuf = Buffer.from(password, 'utf8');
-    const match =
-      expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
-    if (!match) {
-      res.status(401).json({ error: 'Credenciais inválidas.' });
+    if (!password) {
+      res.status(400).json({ error: 'Informe a senha de acesso.' });
       return;
     }
-    const adminName = username || 'admin';
-    const token = signAdminToken(adminName);
-    res.json({ token, username: adminName });
-    return;
+
+    const envPassword = process.env.ADMIN_PASSWORD?.trim();
+    if (envPassword && envPassword.length > 0) {
+      const expectedBuf = Buffer.from(envPassword, 'utf8');
+      const providedBuf = Buffer.from(password, 'utf8');
+      const match =
+        expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+      if (!match) {
+        res.status(401).json({ error: 'Credenciais inválidas.' });
+        return;
+      }
+      const adminName = username || 'admin';
+      const token = signAdminToken(adminName);
+      res.json({ token, username: adminName });
+      return;
+    }
+
+    const row = await db.get<{ id: number; username: string; password_hash: string; salt: string }>(
+      `SELECT id, username, password_hash, salt FROM admin_users WHERE LOWER(username) = LOWER(?)`,
+      [username || 'admin']
+    );
+
+    if (!row || !verifyPassword(password, row.password_hash, row.salt)) {
+      res.status(401).json({ error: 'Usuário ou senha inválidos.' });
+      return;
+    }
+
+    const token = signAdminToken(row.username);
+    res.json({ token, username: row.username });
+  } catch (error) {
+    console.error('Erro em /api/admin/auth/login:', error);
+    res.status(500).json({ error: 'Erro ao validar acesso administrativo.' });
   }
-
-  const row = db
-    .prepare(`SELECT id, username, password_hash, salt FROM admin_users WHERE LOWER(username) = LOWER(?)`)
-    .get(username || 'admin') as
-    | { id: number; username: string; password_hash: string; salt: string }
-    | undefined;
-
-  if (!row || !verifyPassword(password, row.password_hash, row.salt)) {
-    res.status(401).json({ error: 'Usuário ou senha inválidos.' });
-    return;
-  }
-
-  const token = signAdminToken(row.username);
-  res.json({ token, username: row.username });
 });
 
 // Todas as rotas abaixo exigem Bearer Token válido
@@ -164,60 +168,52 @@ adminRouter.use(requireAdmin);
 /**
  * Indicadores gerais de estoque, alertas de estoque baixo e resumo operacional.
  */
-adminRouter.get('/dashboard', (_req, res) => {
+adminRouter.get('/dashboard', async (_req, res) => {
   try {
-    const stats = db
-      .prepare(
-        `SELECT
-           (SELECT COUNT(*) FROM products) as totalProducts,
-           (SELECT COUNT(*) FROM products WHERE is_active = 1) as activeProducts,
-           (SELECT COUNT(*) FROM categories) as totalCategories,
-           (SELECT COUNT(*) FROM orders) as totalOrders,
-           (SELECT COALESCE(SUM(total), 0) FROM orders WHERE status != 'Cancelado') as totalRevenue`
-      )
-      .get() as {
+    const stats = (await db.get<{
       totalProducts: number;
       activeProducts: number;
       totalCategories: number;
       totalOrders: number;
       totalRevenue: number;
-    };
+    }>(
+      `SELECT
+         (SELECT COUNT(*) FROM products) as totalProducts,
+         (SELECT COUNT(*) FROM products WHERE is_active = 1) as activeProducts,
+         (SELECT COUNT(*) FROM categories) as totalCategories,
+         (SELECT COUNT(*) FROM orders) as totalOrders,
+         (SELECT COALESCE(SUM(total), 0) FROM orders WHERE status != 'Cancelado') as totalRevenue`
+    )) ?? { totalProducts: 0, activeProducts: 0, totalCategories: 0, totalOrders: 0, totalRevenue: 0 };
 
-    const stockByRegion = db
-      .prepare(
-        `SELECT r.id as regionId, r.slug as regionSlug, r.name as regionName,
-                COALESCE(SUM(rs.quantity), 0) as totalUnits,
-                COUNT(DISTINCT CASE WHEN rs.quantity > 0 AND rs.is_available = 1 THEN p.id END) as availableProducts
-         FROM regions r
-         LEFT JOIN regional_stock rs ON rs.region_id = r.id
-         LEFT JOIN products p ON p.id = rs.product_id AND p.is_active = 1
-         GROUP BY r.id
-         ORDER BY r.id ASC`
-      )
-      .all();
+    const stockByRegion = await db.all(
+      `SELECT r.id as regionId, r.slug as regionSlug, r.name as regionName,
+              COALESCE(SUM(rs.quantity), 0) as totalUnits,
+              COUNT(DISTINCT CASE WHEN rs.quantity > 0 AND rs.is_available = 1 THEN p.id END) as availableProducts
+       FROM regions r
+       LEFT JOIN regional_stock rs ON rs.region_id = r.id
+       LEFT JOIN products p ON p.id = rs.product_id AND p.is_active = 1
+       GROUP BY r.id
+       ORDER BY r.id ASC`
+    );
 
-    const lowStockAlerts = db
-      .prepare(
-        `SELECT p.id as productId, p.name as productName, p.image_url as imageUrl, p.low_stock_threshold as threshold,
-                pv.id as variantId, pv.name as variantName,
-                r.id as regionId, r.name as regionName, r.slug as regionSlug,
-                COALESCE(rs.quantity, 0) as quantity, COALESCE(rs.is_available, 0) as isAvailable
-         FROM product_variants pv
-         JOIN products p ON p.id = pv.product_id
-         CROSS JOIN regions r
-         LEFT JOIN regional_stock rs ON rs.variant_id = pv.id AND rs.region_id = r.id
-         WHERE p.is_active = 1 AND pv.is_active = 1 AND COALESCE(rs.quantity, 0) <= p.low_stock_threshold
-         ORDER BY COALESCE(rs.quantity, 0) ASC, p.name ASC`
-      )
-      .all();
+    const lowStockAlerts = await db.all(
+      `SELECT p.id as productId, p.name as productName, p.image_url as imageUrl, p.low_stock_threshold as threshold,
+              pv.id as variantId, pv.name as variantName,
+              r.id as regionId, r.name as regionName, r.slug as regionSlug,
+              COALESCE(rs.quantity, 0) as quantity, COALESCE(rs.is_available, 0) as isAvailable
+       FROM product_variants pv
+       JOIN products p ON p.id = pv.product_id
+       CROSS JOIN regions r
+       LEFT JOIN regional_stock rs ON rs.variant_id = pv.id AND rs.region_id = r.id
+       WHERE p.is_active = 1 AND pv.is_active = 1 AND COALESCE(rs.quantity, 0) <= p.low_stock_threshold
+       ORDER BY COALESCE(rs.quantity, 0) ASC, p.name ASC`
+    );
 
-    const recentOrders = db
-      .prepare(
-        `SELECT id, order_code as orderCode, region_name as regionName, customer_name as customerName,
-                total, status, created_at as createdAt
-         FROM orders ORDER BY id DESC LIMIT 6`
-      )
-      .all();
+    const recentOrders = await db.all(
+      `SELECT id, order_code as orderCode, region_name as regionName, customer_name as customerName,
+              total, status, created_at as createdAt
+       FROM orders ORDER BY id DESC LIMIT 6`
+    );
 
     res.json({ stats, stockByRegion, lowStockAlerts, recentOrders });
   } catch (error) {
@@ -227,10 +223,10 @@ adminRouter.get('/dashboard', (_req, res) => {
 });
 
 /**
- * Upload de imagem para produtos ou logotipo com verificação estrita de diretório.
+ * Upload de imagem para produtos via Vercel Blob (em produção) ou diretório local (em dev).
  */
 adminRouter.post('/upload', (req: AuthenticatedRequest, res) => {
-  upload.single('image')(req, res, (err) => {
+  upload.single('image')(req, res, async (err) => {
     if (err) {
       res.status(400).json({ error: err.message || 'Falha no upload da imagem.' });
       return;
@@ -240,45 +236,65 @@ adminRouter.post('/upload', (req: AuthenticatedRequest, res) => {
       return;
     }
 
-    const resolvedPath = path.resolve(req.file.path);
-    if (!resolvedPath.startsWith(UPLOAD_DIR + path.sep)) {
-      fs.unlinkSync(resolvedPath);
-      res.status(400).json({ error: 'Caminho de arquivo inválido.' });
-      return;
-    }
+    const ext = ALLOWED_MIME[req.file.mimetype] || '.png';
+    const uniqueName = `prod_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
 
-    const publicUrl = `/uploads/${req.file.filename}`;
-    recordAuditLog(
-      req.adminUser?.username || 'admin',
-      'UPLOAD_IMAGE',
-      'media',
-      null,
-      `Nova fotografia enviada: ${req.file.originalname}`,
-      { url: publicUrl }
-    );
-    res.status(201).json({ url: publicUrl });
+    try {
+      let publicUrl: string;
+      const blobToken = process.env.BLOB_READ_WRITE_TOKEN?.trim();
+
+      if (blobToken) {
+        const blob = await put(`products/${uniqueName}`, req.file.buffer, {
+          access: 'public',
+          contentType: req.file.mimetype,
+          token: blobToken,
+        });
+        publicUrl = blob.url;
+      } else if (process.env.VERCEL) {
+        res.status(503).json({
+          error:
+            'Upload de imagens na Vercel requer a variável BLOB_READ_WRITE_TOKEN (Vercel Blob). Você também pode selecionar uma imagem existente do catálogo.',
+        });
+        return;
+      } else {
+        if (!fs.existsSync(UPLOAD_DIR)) {
+          fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+        }
+        const targetPath = path.resolve(UPLOAD_DIR, uniqueName);
+        if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+          res.status(400).json({ error: 'Caminho de arquivo inválido.' });
+          return;
+        }
+        fs.writeFileSync(targetPath, req.file.buffer);
+        publicUrl = `/uploads/${uniqueName}`;
+      }
+
+      await recordAuditLog(
+        req.adminUser?.username || 'admin',
+        'UPLOAD_IMAGE',
+        'media',
+        null,
+        `Nova fotografia enviada: ${req.file.originalname}`,
+        { url: publicUrl }
+      );
+      res.status(201).json({ url: publicUrl });
+    } catch (uploadError) {
+      console.error('Erro ao salvar imagem:', uploadError);
+      res.status(500).json({ error: 'Erro ao processar envio da imagem.' });
+    }
   });
 });
 
 /**
  * Lista completa de produtos (ativos e inativos) com variantes e matriz de estoque regional.
  */
-adminRouter.get('/products', (_req, res) => {
+adminRouter.get('/products', async (_req, res) => {
   try {
-    const regions = db.prepare(`SELECT id, slug, name FROM regions ORDER BY id ASC`).all() as Array<{
-      id: number;
-      slug: string;
-      name: string;
-    }>;
+    const regions = await db.all<{ id: number; slug: string; name: string }>(
+      `SELECT id, slug, name FROM regions ORDER BY id ASC`
+    );
 
-    const products = db
-      .prepare(
-        `SELECT p.*, c.name as category_name
-         FROM products p
-         JOIN categories c ON c.id = p.category_id
-         ORDER BY p.id DESC`
-      )
-      .all() as Array<{
+    const products = await db.all<{
       id: number;
       category_id: number;
       category_name: string;
@@ -292,61 +308,66 @@ adminRouter.get('/products', (_req, res) => {
       low_stock_threshold: number;
       created_at: string;
       updated_at: string;
-    }>;
-
-    const variantsStmt = db.prepare(`SELECT * FROM product_variants WHERE product_id = ? ORDER BY id ASC`);
-    const stockStmt = db.prepare(
-      `SELECT region_id, quantity, is_available FROM regional_stock WHERE variant_id = ?`
+    }>(
+      `SELECT p.*, c.name as category_name
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+       ORDER BY p.id DESC`
     );
 
-    const mapped = products.map((p) => {
-      const variants = (
-        variantsStmt.all(p.id) as Array<{
+    const mapped = await Promise.all(
+      products.map(async (p) => {
+        const variantsRaw = await db.all<{
           id: number;
           name: string;
           sku: string;
           is_active: number;
-        }>
-      ).map((v) => {
-        const stockRows = stockStmt.all(v.id) as Array<{
-          region_id: number;
-          quantity: number;
-          is_available: number;
-        }>;
-        const stockByRegion: Record<number, { quantity: number; isAvailable: boolean }> = {};
-        for (const r of regions) {
-          const found = stockRows.find((s) => s.region_id === r.id);
-          stockByRegion[r.id] = {
-            quantity: found?.quantity ?? 0,
-            isAvailable: Boolean(found?.is_available ?? 1),
-          };
-        }
-        return {
-          id: v.id,
-          name: v.name,
-          sku: v.sku,
-          isActive: Boolean(v.is_active),
-          stockByRegion,
-        };
-      });
+        }>(`SELECT * FROM product_variants WHERE product_id = ? ORDER BY id ASC`, [p.id]);
 
-      return {
-        id: p.id,
-        categoryId: p.category_id,
-        categoryName: p.category_name,
-        name: p.name,
-        slug: p.slug,
-        description: p.description,
-        price: p.price,
-        imageUrl: p.image_url,
-        isFeatured: Boolean(p.is_featured),
-        isActive: Boolean(p.is_active),
-        lowStockThreshold: p.low_stock_threshold,
-        createdAt: p.created_at,
-        updatedAt: p.updated_at,
-        variants,
-      };
-    });
+        const variants = await Promise.all(
+          variantsRaw.map(async (v) => {
+            const stockRows = await db.all<{
+              region_id: number;
+              quantity: number;
+              is_available: number;
+            }>(`SELECT region_id, quantity, is_available FROM regional_stock WHERE variant_id = ?`, [v.id]);
+
+            const stockByRegion: Record<number, { quantity: number; isAvailable: boolean }> = {};
+            for (const r of regions) {
+              const found = stockRows.find((s) => s.region_id === r.id);
+              stockByRegion[r.id] = {
+                quantity: found?.quantity ?? 0,
+                isAvailable: Boolean(found?.is_available ?? 1),
+              };
+            }
+            return {
+              id: v.id,
+              name: v.name,
+              sku: v.sku,
+              isActive: Boolean(v.is_active),
+              stockByRegion,
+            };
+          })
+        );
+
+        return {
+          id: p.id,
+          categoryId: p.category_id,
+          categoryName: p.category_name,
+          name: p.name,
+          slug: p.slug,
+          description: p.description,
+          price: p.price,
+          imageUrl: p.image_url,
+          isFeatured: Boolean(p.is_featured),
+          isActive: Boolean(p.is_active),
+          lowStockThreshold: p.low_stock_threshold,
+          createdAt: p.created_at,
+          updatedAt: p.updated_at,
+          variants,
+        };
+      })
+    );
 
     res.json({ regions, products: mapped });
   } catch (error) {
@@ -369,13 +390,21 @@ function validateImageUrl(url: unknown): string {
   if (trimmed.startsWith('/assets/') || trimmed.startsWith('/uploads/')) {
     return trimmed;
   }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.public.blob.vercel-storage.com')) {
+      return parsed.toString();
+    }
+  } catch {
+    // URL inválida
+  }
   return '';
 }
 
 /**
  * Cria novo produto com variantes e estoques regionais.
  */
-adminRouter.post('/products', (req: AuthenticatedRequest, res) => {
+adminRouter.post('/products', async (req: AuthenticatedRequest, res) => {
   try {
     const {
       name,
@@ -427,17 +456,15 @@ adminRouter.post('/products', (req: AuthenticatedRequest, res) => {
       return;
     }
 
-    const regions = db.prepare(`SELECT id FROM regions`).all() as Array<{ id: number }>;
+    const regions = await db.all<{ id: number }>(`SELECT id FROM regions`);
     const baseSlug = slugify(cleanName) || 'produto';
     const finalSlug = `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const tx = db.transaction(() => {
-      const prodRes = db
-        .prepare(
-          `INSERT INTO products (category_id, name, slug, description, price, image_url, is_featured, is_active, low_stock_threshold)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
+    const id = await db.transaction(async (tx) => {
+      const prodRes = await tx.run(
+        `INSERT INTO products (category_id, name, slug, description, price, image_url, is_featured, is_active, low_stock_threshold)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
           numCategoryId,
           cleanName,
           finalSlug,
@@ -446,43 +473,43 @@ adminRouter.post('/products', (req: AuthenticatedRequest, res) => {
           safeImageUrl,
           isFeatured ? 1 : 0,
           isActive === false ? 0 : 1,
-          threshold
-        );
-      const productId = Number(prodRes.lastInsertRowid);
-
-      const insertVar = db.prepare(
-        `INSERT INTO product_variants (product_id, name, sku, is_active) VALUES (?, ?, ?, ?)`
+          threshold,
+        ]
       );
-      const insertStock = db.prepare(
-        `INSERT INTO regional_stock (region_id, product_id, variant_id, quantity, is_available) VALUES (?, ?, ?, ?, ?)`
-      );
+      const productId = prodRes.lastInsertRowid;
 
       for (const v of variants) {
         const varName = typeof v.name === 'string' && v.name.trim() ? v.name.trim() : 'Padrão';
         const varSku = typeof v.sku === 'string' ? v.sku.trim() : '';
-        const varRes = insertVar.run(productId, varName, varSku, v.isActive === false ? 0 : 1);
-        const variantId = Number(varRes.lastInsertRowid);
+        const varRes = await tx.run(
+          `INSERT INTO product_variants (product_id, name, sku, is_active) VALUES (?, ?, ?, ?)`,
+          [productId, varName, varSku, v.isActive === false ? 0 : 1]
+        );
+        const variantId = varRes.lastInsertRowid;
 
         for (const r of regions) {
           const regEntry = v.stockByRegion?.[String(r.id)];
           const qty = Math.max(0, Number.isFinite(Number(regEntry?.quantity)) ? Math.floor(Number(regEntry.quantity)) : 0);
           const avail = regEntry?.isAvailable === false ? 0 : qty > 0 ? 1 : 0;
-          insertStock.run(r.id, productId, variantId, qty, avail);
+          await tx.run(
+            `INSERT INTO regional_stock (region_id, product_id, variant_id, quantity, is_available) VALUES (?, ?, ?, ?, ?)`,
+            [r.id, productId, variantId, qty, avail]
+          );
         }
       }
 
-      recordAuditLog(
+      await recordAuditLog(
         req.adminUser?.username || 'admin',
         'CREATE',
         'product',
         productId,
         `Produto "${cleanName}" cadastrado (R$ ${numPrice.toFixed(2)}).`,
-        { name: cleanName, price: numPrice, variantsCount: variants.length }
+        { name: cleanName, price: numPrice, variantsCount: variants.length },
+        tx
       );
       return productId;
     });
 
-    const id = tx();
     res.status(201).json({ id });
   } catch (error) {
     console.error('Erro ao criar produto:', error);
@@ -493,7 +520,7 @@ adminRouter.post('/products', (req: AuthenticatedRequest, res) => {
 /**
  * Atualiza produto, variantes e estoques regionais individuais.
  */
-adminRouter.put('/products/:id', (req: AuthenticatedRequest, res) => {
+adminRouter.put('/products/:id', async (req: AuthenticatedRequest, res) => {
   const productId = Number(req.params.id);
   if (!Number.isInteger(productId) || productId <= 0) {
     res.status(400).json({ error: 'ID de produto inválido.' });
@@ -501,9 +528,10 @@ adminRouter.put('/products/:id', (req: AuthenticatedRequest, res) => {
   }
 
   try {
-    const existing = db.prepare(`SELECT * FROM products WHERE id = ?`).get(productId) as
-      | { id: number; name: string; price: number }
-      | undefined;
+    const existing = await db.get<{ id: number; name: string; price: number }>(
+      `SELECT * FROM products WHERE id = ?`,
+      [productId]
+    );
     if (!existing) {
       res.status(404).json({ error: 'Produto não encontrado.' });
       return;
@@ -547,40 +575,32 @@ adminRouter.put('/products/:id', (req: AuthenticatedRequest, res) => {
       return;
     }
 
-    const regions = db.prepare(`SELECT id FROM regions`).all() as Array<{ id: number }>;
+    const regions = await db.all<{ id: number }>(`SELECT id FROM regions`);
 
-    const tx = db.transaction(() => {
-      db.prepare(
+    await db.transaction(async (tx) => {
+      await tx.run(
         `UPDATE products
          SET category_id = ?, name = ?, description = ?, price = ?, image_url = ?,
              is_featured = ?, is_active = ?, low_stock_threshold = ?, updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(
-        numCategoryId,
-        cleanName,
-        cleanDesc,
-        numPrice,
-        safeImageUrl,
-        isFeatured ? 1 : 0,
-        isActive === false ? 0 : 1,
-        threshold,
-        productId
+         WHERE id = ?`,
+        [
+          numCategoryId,
+          cleanName,
+          cleanDesc,
+          numPrice,
+          safeImageUrl,
+          isFeatured ? 1 : 0,
+          isActive === false ? 0 : 1,
+          threshold,
+          productId,
+        ]
       );
 
       const currentVarIds = (
-        db.prepare(`SELECT id FROM product_variants WHERE product_id = ?`).all(productId) as Array<{ id: number }>
+        await tx.all<{ id: number }>(`SELECT id FROM product_variants WHERE product_id = ?`, [productId])
       ).map((r) => r.id);
 
       const submittedIds = new Set<number>();
-      const updateVar = db.prepare(`UPDATE product_variants SET name = ?, sku = ?, is_active = ? WHERE id = ? AND product_id = ?`);
-      const insertVar = db.prepare(`INSERT INTO product_variants (product_id, name, sku, is_active) VALUES (?, ?, ?, ?)`);
-      const upsertStock = db.prepare(
-        `INSERT INTO regional_stock (region_id, product_id, variant_id, quantity, is_available)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(region_id, variant_id) DO UPDATE SET
-           quantity = excluded.quantity,
-           is_available = excluded.is_available`
-      );
 
       for (const v of variants) {
         const varName = typeof v.name === 'string' && v.name.trim() ? v.name.trim() : 'Padrão';
@@ -591,10 +611,16 @@ adminRouter.put('/products/:id', (req: AuthenticatedRequest, res) => {
         if (v.id && currentVarIds.includes(v.id)) {
           variantId = v.id;
           submittedIds.add(variantId);
-          updateVar.run(varName, varSku, varActive, variantId, productId);
+          await tx.run(
+            `UPDATE product_variants SET name = ?, sku = ?, is_active = ? WHERE id = ? AND product_id = ?`,
+            [varName, varSku, varActive, variantId, productId]
+          );
         } else {
-          const ins = insertVar.run(productId, varName, varSku, varActive);
-          variantId = Number(ins.lastInsertRowid);
+          const ins = await tx.run(
+            `INSERT INTO product_variants (product_id, name, sku, is_active) VALUES (?, ?, ?, ?)`,
+            [productId, varName, varSku, varActive]
+          );
+          variantId = ins.lastInsertRowid;
           submittedIds.add(variantId);
         }
 
@@ -602,28 +628,34 @@ adminRouter.put('/products/:id', (req: AuthenticatedRequest, res) => {
           const regEntry = v.stockByRegion?.[String(r.id)];
           const qty = Math.max(0, Number.isFinite(Number(regEntry?.quantity)) ? Math.floor(Number(regEntry.quantity)) : 0);
           const avail = regEntry?.isAvailable === false ? 0 : qty > 0 ? 1 : 0;
-          upsertStock.run(r.id, productId, variantId, qty, avail);
+          await tx.run(
+            `INSERT INTO regional_stock (region_id, product_id, variant_id, quantity, is_available)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(region_id, variant_id) DO UPDATE SET
+               quantity = excluded.quantity,
+               is_available = excluded.is_available`,
+            [r.id, productId, variantId, qty, avail]
+          );
         }
       }
 
-      // Remove variantes excluídas na edição
       for (const oldId of currentVarIds) {
         if (!submittedIds.has(oldId)) {
-          db.prepare(`DELETE FROM product_variants WHERE id = ?`).run(oldId);
+          await tx.run(`DELETE FROM product_variants WHERE id = ?`, [oldId]);
         }
       }
 
-      recordAuditLog(
+      await recordAuditLog(
         req.adminUser?.username || 'admin',
         'UPDATE',
         'product',
         productId,
         `Produto "${cleanName}" atualizado (R$ ${numPrice.toFixed(2)}).`,
-        { previousName: existing.name, previousPrice: existing.price, newPrice: numPrice }
+        { previousName: existing.name, previousPrice: existing.price, newPrice: numPrice },
+        tx
       );
     });
 
-    tx();
     res.json({ ok: true });
   } catch (error) {
     console.error('Erro ao atualizar produto:', error);
@@ -634,68 +666,85 @@ adminRouter.put('/products/:id', (req: AuthenticatedRequest, res) => {
 /**
  * Ativa ou desativa produto rapidamente.
  */
-adminRouter.patch('/products/:id/toggle', (req: AuthenticatedRequest, res) => {
-  const productId = Number(req.params.id);
-  const existing = db.prepare(`SELECT id, name, is_active FROM products WHERE id = ?`).get(productId) as
-    | { id: number; name: string; is_active: number }
-    | undefined;
+adminRouter.patch('/products/:id/toggle', async (req: AuthenticatedRequest, res) => {
+  try {
+    const productId = Number(req.params.id);
+    const existing = await db.get<{ id: number; name: string; is_active: number }>(
+      `SELECT id, name, is_active FROM products WHERE id = ?`,
+      [productId]
+    );
 
-  if (!existing) {
-    res.status(404).json({ error: 'Produto não encontrado.' });
-    return;
+    if (!existing) {
+      res.status(404).json({ error: 'Produto não encontrado.' });
+      return;
+    }
+
+    const nextActive = existing.is_active ? 0 : 1;
+    await db.run(`UPDATE products SET is_active = ?, updated_at = datetime('now') WHERE id = ?`, [
+      nextActive,
+      productId,
+    ]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'TOGGLE_STATUS',
+      'product',
+      productId,
+      `Produto "${existing.name}" ${nextActive ? 'ativado' : 'desativado'}.`
+    );
+    res.json({ isActive: Boolean(nextActive) });
+  } catch (error) {
+    console.error('Erro ao alternar status do produto:', error);
+    res.status(500).json({ error: 'Erro ao atualizar status do produto.' });
   }
-
-  const nextActive = existing.is_active ? 0 : 1;
-  db.prepare(`UPDATE products SET is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(nextActive, productId);
-  recordAuditLog(
-    req.adminUser?.username || 'admin',
-    'TOGGLE_STATUS',
-    'product',
-    productId,
-    `Produto "${existing.name}" ${nextActive ? 'ativado' : 'desativado'}.`
-  );
-  res.json({ isActive: Boolean(nextActive) });
 });
 
 /**
  * Exclui produto e suas variantes/estoques associados.
  */
-adminRouter.delete('/products/:id', (req: AuthenticatedRequest, res) => {
-  const productId = Number(req.params.id);
-  const existing = db.prepare(`SELECT id, name FROM products WHERE id = ?`).get(productId) as
-    | { id: number; name: string }
-    | undefined;
+adminRouter.delete('/products/:id', async (req: AuthenticatedRequest, res) => {
+  try {
+    const productId = Number(req.params.id);
+    const existing = await db.get<{ id: number; name: string }>(`SELECT id, name FROM products WHERE id = ?`, [
+      productId,
+    ]);
 
-  if (!existing) {
-    res.status(404).json({ error: 'Produto não encontrado.' });
-    return;
+    if (!existing) {
+      res.status(404).json({ error: 'Produto não encontrado.' });
+      return;
+    }
+
+    await db.run(`DELETE FROM products WHERE id = ?`, [productId]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'DELETE',
+      'product',
+      productId,
+      `Produto "${existing.name}" excluído do catálogo.`
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao excluir produto:', error);
+    res.status(500).json({ error: 'Erro ao excluir produto.' });
   }
-
-  db.prepare(`DELETE FROM products WHERE id = ?`).run(productId);
-  recordAuditLog(
-    req.adminUser?.username || 'admin',
-    'DELETE',
-    'product',
-    productId,
-    `Produto "${existing.name}" excluído do catálogo.`
-  );
-  res.json({ ok: true });
 });
 
 /**
  * Gestão de categorias.
  */
-adminRouter.get('/categories', (_req, res) => {
-  const rows = db
-    .prepare(
+adminRouter.get('/categories', async (_req, res) => {
+  try {
+    const rows = await db.all(
       `SELECT c.*, (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id) as productCount
        FROM categories c ORDER BY c.display_order ASC, c.name ASC`
-    )
-    .all();
-  res.json({ categories: rows });
+    );
+    res.json({ categories: rows });
+  } catch (error) {
+    console.error('Erro ao listar categorias:', error);
+    res.status(500).json({ error: 'Erro ao listar categorias.' });
+  }
 });
 
-adminRouter.post('/categories', (req: AuthenticatedRequest, res) => {
+adminRouter.post('/categories', async (req: AuthenticatedRequest, res) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
   const displayOrder = Number(req.body?.displayOrder ?? 0) || 0;
@@ -707,170 +756,235 @@ adminRouter.post('/categories', (req: AuthenticatedRequest, res) => {
 
   const slug = slugify(name) || `cat-${Date.now()}`;
   try {
-    const result = db
-      .prepare(`INSERT INTO categories (name, slug, description, display_order, is_active) VALUES (?, ?, ?, ?, 1)`)
-      .run(name, slug, description, displayOrder);
-    const id = Number(result.lastInsertRowid);
-    recordAuditLog(req.adminUser?.username || 'admin', 'CREATE', 'category', id, `Categoria "${name}" criada.`);
+    const result = await db.run(
+      `INSERT INTO categories (name, slug, description, display_order, is_active) VALUES (?, ?, ?, ?, 1)`,
+      [name, slug, description, displayOrder]
+    );
+    const id = result.lastInsertRowid;
+    await recordAuditLog(req.adminUser?.username || 'admin', 'CREATE', 'category', id, `Categoria "${name}" criada.`);
     res.status(201).json({ id, slug });
   } catch {
     res.status(409).json({ error: 'Já existe uma categoria com esse nome.' });
   }
 });
 
-adminRouter.put('/categories/:id', (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
-  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
-  const isActive = req.body?.isActive === false ? 0 : 1;
+adminRouter.put('/categories/:id', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const isActive = req.body?.isActive === false ? 0 : 1;
 
-  if (name.length < 2) {
-    res.status(400).json({ error: 'Nome inválido.' });
-    return;
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Nome inválido.' });
+      return;
+    }
+
+    await db.run(`UPDATE categories SET name = ?, description = ?, is_active = ? WHERE id = ?`, [
+      name,
+      description,
+      isActive,
+      id,
+    ]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'UPDATE',
+      'category',
+      id,
+      `Categoria "${name}" atualizada.`
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao atualizar categoria:', error);
+    res.status(500).json({ error: 'Erro ao atualizar categoria.' });
   }
-
-  db.prepare(`UPDATE categories SET name = ?, description = ?, is_active = ? WHERE id = ?`).run(
-    name,
-    description,
-    isActive,
-    id
-  );
-  recordAuditLog(req.adminUser?.username || 'admin', 'UPDATE', 'category', id, `Categoria "${name}" atualizada.`);
-  res.json({ ok: true });
 });
 
-adminRouter.delete('/categories/:id', (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
-  const usage = db.prepare(`SELECT COUNT(*) as c FROM products WHERE category_id = ?`).get(id) as { c: number };
-  if (usage.c > 0) {
-    res.status(409).json({ error: 'Não é possível excluir categoria que possui produtos vinculados.' });
-    return;
+adminRouter.delete('/categories/:id', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    const usage = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM products WHERE category_id = ?`, [id])) ?? {
+      c: 0,
+    };
+    if (usage.c > 0) {
+      res.status(409).json({ error: 'Não é possível excluir categoria que possui produtos vinculados.' });
+      return;
+    }
+    const cat = await db.get<{ name: string }>(`SELECT name FROM categories WHERE id = ?`, [id]);
+    if (!cat) {
+      res.status(404).json({ error: 'Categoria não encontrada.' });
+      return;
+    }
+    await db.run(`DELETE FROM categories WHERE id = ?`, [id]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'DELETE',
+      'category',
+      id,
+      `Categoria "${cat.name}" excluída.`
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao excluir categoria:', error);
+    res.status(500).json({ error: 'Erro ao excluir categoria.' });
   }
-  const cat = db.prepare(`SELECT name FROM categories WHERE id = ?`).get(id) as { name: string } | undefined;
-  if (!cat) {
-    res.status(404).json({ error: 'Categoria não encontrada.' });
-    return;
-  }
-  db.prepare(`DELETE FROM categories WHERE id = ?`).run(id);
-  recordAuditLog(req.adminUser?.username || 'admin', 'DELETE', 'category', id, `Categoria "${cat.name}" excluída.`);
-  res.json({ ok: true });
 });
 
 /**
- * Configurações regionais (Recife / Gravatá).
+ * Configurações regionais (Pernambuco - PE).
  */
-adminRouter.get('/regions', (_req, res) => {
-  const rows = db.prepare(`SELECT * FROM regions ORDER BY id ASC`).all();
-  res.json({ regions: rows });
+adminRouter.get('/regions', async (_req, res) => {
+  try {
+    const rows = await db.all(`SELECT * FROM regions ORDER BY id ASC`);
+    res.json({ regions: rows });
+  } catch (error) {
+    console.error('Erro ao listar regiões:', error);
+    res.status(500).json({ error: 'Erro ao carregar regiões.' });
+  }
 });
 
-adminRouter.put('/regions/:id', (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
-  const existing = db.prepare(`SELECT id, name FROM regions WHERE id = ?`).get(id) as
-    | { id: number; name: string }
-    | undefined;
-  if (!existing) {
-    res.status(404).json({ error: 'Região não encontrada.' });
-    return;
+adminRouter.put('/regions/:id', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    const existing = await db.get<{ id: number; name: string }>(`SELECT id, name FROM regions WHERE id = ?`, [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Região não encontrada.' });
+      return;
+    }
+
+    const isActive = req.body?.isActive === false ? 0 : 1;
+    const deliveryFee = Math.max(0, Number(req.body?.deliveryFee ?? 0) || 0);
+    const deliveryTime = typeof req.body?.deliveryTime === 'string' ? req.body.deliveryTime.trim() : 'Entrega em todo PE';
+    const whatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp.replace(/\D/g, '') : '';
+    const pickupInfo = typeof req.body?.pickupInfo === 'string' ? req.body.pickupInfo.trim() : '';
+    const notice = typeof req.body?.notice === 'string' ? req.body.notice.trim() : '';
+
+    await db.run(
+      `UPDATE regions
+       SET is_active = ?, delivery_fee = ?, delivery_time = ?, whatsapp = ?, pickup_info = ?, notice = ?
+       WHERE id = ?`,
+      [isActive, deliveryFee, deliveryTime, whatsapp, pickupInfo, notice, id]
+    );
+
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'UPDATE',
+      'region',
+      id,
+      `Configurações da região "${existing.name}" atualizadas (Ativa: ${isActive ? 'Sim' : 'Não'}).`
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao atualizar região:', error);
+    res.status(500).json({ error: 'Erro ao atualizar região.' });
   }
-
-  const isActive = req.body?.isActive === false ? 0 : 1;
-  const deliveryFee = Math.max(0, Number(req.body?.deliveryFee ?? 0) || 0);
-  const deliveryTime = typeof req.body?.deliveryTime === 'string' ? req.body.deliveryTime.trim() : '40-60 min';
-  const whatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp.replace(/\D/g, '') : '';
-  const pickupInfo = typeof req.body?.pickupInfo === 'string' ? req.body.pickupInfo.trim() : '';
-  const notice = typeof req.body?.notice === 'string' ? req.body.notice.trim() : '';
-
-  db.prepare(
-    `UPDATE regions
-     SET is_active = ?, delivery_fee = ?, delivery_time = ?, whatsapp = ?, pickup_info = ?, notice = ?
-     WHERE id = ?`
-  ).run(isActive, deliveryFee, deliveryTime, whatsapp, pickupInfo, notice, id);
-
-  recordAuditLog(
-    req.adminUser?.username || 'admin',
-    'UPDATE',
-    'region',
-    id,
-    `Configurações da região "${existing.name}" atualizadas (Ativa: ${isActive ? 'Sim' : 'Não'}, Taxa: R$ ${deliveryFee.toFixed(2)}).`
-  );
-  res.json({ ok: true });
 });
 
 /**
  * Gestão de pedidos recebidos.
  */
-adminRouter.get('/orders', (_req, res) => {
-  const orders = db.prepare(`SELECT * FROM orders ORDER BY id DESC LIMIT 100`).all() as Array<Record<string, unknown>>;
-  const itemStmt = db.prepare(`SELECT * FROM order_items WHERE order_id = ?`);
-  const mapped = orders.map((order) => ({
-    ...order,
-    items: itemStmt.all(order.id as number),
-  }));
-  res.json({ orders: mapped });
+adminRouter.get('/orders', async (_req, res) => {
+  try {
+    const orders = await db.all<Record<string, unknown>>(`SELECT * FROM orders ORDER BY id DESC LIMIT 100`);
+    const mapped = await Promise.all(
+      orders.map(async (order) => ({
+        ...order,
+        items: await db.all(`SELECT * FROM order_items WHERE order_id = ?`, [order.id]),
+      }))
+    );
+    res.json({ orders: mapped });
+  } catch (error) {
+    console.error('Erro ao listar pedidos:', error);
+    res.status(500).json({ error: 'Erro ao carregar pedidos.' });
+  }
 });
 
 const ALLOWED_ORDER_STATUS = new Set(['Recebido', 'Em separação', 'Saiu para entrega', 'Concluído', 'Cancelado']);
 
-adminRouter.patch('/orders/:id/status', (req: AuthenticatedRequest, res) => {
-  const id = Number(req.params.id);
-  const status = typeof req.body?.status === 'string' ? req.body.status.trim() : '';
-  if (!ALLOWED_ORDER_STATUS.has(status)) {
-    res.status(400).json({ error: 'Status de pedido inválido.' });
-    return;
-  }
+adminRouter.patch('/orders/:id/status', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    const status = typeof req.body?.status === 'string' ? req.body.status.trim() : '';
+    if (!ALLOWED_ORDER_STATUS.has(status)) {
+      res.status(400).json({ error: 'Status de pedido inválido.' });
+      return;
+    }
 
-  const order = db.prepare(`SELECT id, order_code FROM orders WHERE id = ?`).get(id) as
-    | { id: number; order_code: string }
-    | undefined;
-  if (!order) {
-    res.status(404).json({ error: 'Pedido não encontrado.' });
-    return;
-  }
+    const order = await db.get<{ id: number; order_code: string }>(`SELECT id, order_code FROM orders WHERE id = ?`, [
+      id,
+    ]);
+    if (!order) {
+      res.status(404).json({ error: 'Pedido não encontrado.' });
+      return;
+    }
 
-  db.prepare(`UPDATE orders SET status = ? WHERE id = ?`).run(status, id);
-  recordAuditLog(
-    req.adminUser?.username || 'admin',
-    'ORDER_STATUS',
-    'order',
-    id,
-    `Pedido ${order.order_code} alterado para "${status}".`
-  );
-  res.json({ ok: true });
+    await db.run(`UPDATE orders SET status = ? WHERE id = ?`, [status, id]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'ORDER_STATUS',
+      'order',
+      id,
+      `Pedido ${order.order_code} alterado para "${status}".`
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao atualizar status do pedido:', error);
+    res.status(500).json({ error: 'Erro ao atualizar pedido.' });
+  }
 });
 
 /**
  * Histórico administrativo de alterações.
  */
-adminRouter.get('/audit-logs', (_req, res) => {
-  const logs = db.prepare(`SELECT * FROM admin_audit_logs ORDER BY id DESC LIMIT 150`).all();
-  res.json({ logs });
+adminRouter.get('/audit-logs', async (_req, res) => {
+  try {
+    const logs = await db.all(`SELECT * FROM admin_audit_logs ORDER BY id DESC LIMIT 150`);
+    res.json({ logs });
+  } catch (error) {
+    console.error('Erro ao carregar logs:', error);
+    res.status(500).json({ error: 'Erro ao carregar histórico.' });
+  }
 });
 
 /**
  * Configurações gerais da loja (WhatsApp de atendimento, Instagram, aviso legal).
  */
-adminRouter.get('/settings', (_req, res) => {
-  const rows = db.prepare(`SELECT key, value FROM store_settings`).all() as Array<{ key: string; value: string }>;
-  res.json({ settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
+adminRouter.get('/settings', async (_req, res) => {
+  try {
+    const rows = await db.all<{ key: string; value: string }>(`SELECT key, value FROM store_settings`);
+    res.json({ settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
+  } catch (error) {
+    console.error('Erro ao carregar configurações:', error);
+    res.status(500).json({ error: 'Erro ao carregar configurações.' });
+  }
 });
 
-adminRouter.put('/settings', (req: AuthenticatedRequest, res) => {
-  const allowedKeys = ['instagram_handle', 'support_whatsapp', 'legal_notice'];
-  const upsert = db.prepare(
-    `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  );
-
-  const tx = db.transaction(() => {
-    for (const key of allowedKeys) {
-      if (typeof req.body?.[key] === 'string') {
-        upsert.run(key, req.body[key].trim());
+adminRouter.put('/settings', async (req: AuthenticatedRequest, res) => {
+  try {
+    const allowedKeys = ['instagram_handle', 'support_whatsapp', 'legal_notice'];
+    await db.transaction(async (tx) => {
+      for (const key of allowedKeys) {
+        if (typeof req.body?.[key] === 'string') {
+          await tx.run(
+            `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+            [key, req.body[key].trim()]
+          );
+        }
       }
-    }
-    recordAuditLog(req.adminUser?.username || 'admin', 'UPDATE', 'settings', null, 'Configurações de atendimento atualizadas.');
-  });
-
-  tx();
-  res.json({ ok: true });
+      await recordAuditLog(
+        req.adminUser?.username || 'admin',
+        'UPDATE',
+        'settings',
+        null,
+        'Configurações de atendimento atualizadas.',
+        {},
+        tx
+      );
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao atualizar configurações:', error);
+    res.status(500).json({ error: 'Erro ao atualizar configurações.' });
+  }
 });

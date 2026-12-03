@@ -1,31 +1,16 @@
 import 'dotenv/config';
 import express from 'express';
-import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { initDatabase } from './server/db.ts';
-import { adminRouter } from './server/routes/admin.ts';
-import { publicRouter } from './server/routes/public.ts';
+import { createApiApp } from './server/app.ts';
+import { ensureDatabaseInitialized } from './server/db.ts';
 
 async function startServer() {
-  initDatabase();
+  await ensureDatabaseInitialized();
 
-  const app = express();
+  const app = createApiApp();
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
-
-  app.use(express.json({ limit: '2mb' }));
-
-  // Diretórios de mídia estática (uploads do admin e assets originais)
-  const uploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  }
-  app.use('/uploads', express.static(uploadsDir));
-
-  // Rotas da API REST
-  app.use('/api', publicRouter);
-  app.use('/api/admin', adminRouter);
 
   if (!isProd) {
     const vite = await createViteServer({

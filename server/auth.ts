@@ -121,12 +121,12 @@ export function verifyCustomerToken(token: string): AuthTokenPayload | null {
 /**
  * Verifica estado de inicialização da conta administrativa.
  */
-export function getAdminAuthStatus(): { needsSetup: boolean; usesEnvOverride: boolean } {
+export async function getAdminAuthStatus(): Promise<{ needsSetup: boolean; usesEnvOverride: boolean }> {
   const envPass = process.env.ADMIN_PASSWORD?.trim();
   if (envPass && envPass.length > 0) {
     return { needsSetup: false, usesEnvOverride: true };
   }
-  const row = db.prepare(`SELECT COUNT(*) as c FROM admin_users`).get() as { c: number };
+  const row = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM admin_users`)) ?? { c: 0 };
   return { needsSetup: row.c === 0, usesEnvOverride: false };
 }
 

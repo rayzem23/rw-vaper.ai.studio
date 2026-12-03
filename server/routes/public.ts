@@ -54,27 +54,26 @@ interface VariantStockRow {
 /**
  * Retorna configurações da loja, regiões e categorias ativas.
  */
-publicRouter.get('/bootstrap', (_req, res) => {
+publicRouter.get('/bootstrap', async (_req, res) => {
   try {
-    const settingsRows = db.prepare(`SELECT key, value FROM store_settings`).all() as Array<{
-      key: string;
-      value: string;
-    }>;
+    const settingsRows = await db.all<{ key: string; value: string }>(`SELECT key, value FROM store_settings`);
     const settings = Object.fromEntries(settingsRows.map((row) => [row.key, row.value]));
 
-    const regions = db
-      .prepare(
-        `SELECT id, slug, name, state, is_active, delivery_fee, delivery_time, whatsapp, pickup_info, notice
-         FROM regions ORDER BY id ASC`
-      )
-      .all() as RegionRow[];
+    const regions = await db.all<RegionRow>(
+      `SELECT id, slug, name, state, is_active, delivery_fee, delivery_time, whatsapp, pickup_info, notice
+       FROM regions ORDER BY id ASC`
+    );
 
-    const categories = db
-      .prepare(
-        `SELECT id, name, slug, description, display_order
-         FROM categories WHERE is_active = 1 ORDER BY display_order ASC, name ASC`
-      )
-      .all();
+    const categories = await db.all<{
+      id: number;
+      name: string;
+      slug: string;
+      description: string;
+      display_order: number;
+    }>(
+      `SELECT id, name, slug, description, display_order
+       FROM categories WHERE is_active = 1 ORDER BY display_order ASC, name ASC`
+    );
 
     res.json({
       settings,
@@ -101,7 +100,7 @@ publicRouter.get('/bootstrap', (_req, res) => {
 /**
  * Lista produtos ativos com variantes e estoque específico da região selecionada.
  */
-publicRouter.get('/products', (req, res) => {
+publicRouter.get('/products', async (req, res) => {
   try {
     const regionSlug =
       typeof req.query.region === 'string' && req.query.region.trim()
@@ -111,14 +110,15 @@ publicRouter.get('/products', (req, res) => {
     const search = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const onlyFeatured = req.query.featured === 'true';
 
-    let region = db
-      .prepare(`SELECT id, slug, name, is_active FROM regions WHERE slug = ?`)
-      .get(regionSlug) as { id: number; slug: string; name: string; is_active: number } | undefined;
+    let region = await db.get<{ id: number; slug: string; name: string; is_active: number }>(
+      `SELECT id, slug, name, is_active FROM regions WHERE slug = ?`,
+      [regionSlug]
+    );
 
     if (!region) {
-      region = db
-        .prepare(`SELECT id, slug, name, is_active FROM regions ORDER BY id ASC LIMIT 1`)
-        .get() as { id: number; slug: string; name: string; is_active: number } | undefined;
+      region = await db.get<{ id: number; slug: string; name: string; is_active: number }>(
+        `SELECT id, slug, name, is_active FROM regions ORDER BY id ASC LIMIT 1`
+      );
     }
 
     if (!region) {
@@ -144,61 +144,62 @@ publicRouter.get('/products', (req, res) => {
       params.push(likeTerm, likeTerm, likeTerm);
     }
 
-    const products = db
-      .prepare(
-        `SELECT p.id, p.category_id, c.name as category_name, c.slug as category_slug,
-                p.name, p.slug, p.description, p.price, p.image_url, p.is_featured,
-                p.is_active, p.low_stock_threshold
-         FROM products p
-         JOIN categories c ON c.id = p.category_id
-         WHERE ${conditions.join(' AND ')}
-         ORDER BY p.is_featured DESC, p.id ASC`
-      )
-      .all(...params) as ProductQueryRow[];
-
-    const variantStmt = db.prepare(
-      `SELECT pv.id, pv.product_id, pv.name, pv.sku, pv.is_active,
-              rs.quantity, rs.is_available
-       FROM product_variants pv
-       LEFT JOIN regional_stock rs ON rs.variant_id = pv.id AND rs.region_id = ?
-       WHERE pv.product_id = ? AND pv.is_active = 1
-       ORDER BY pv.id ASC`
+    const products = await db.all<ProductQueryRow>(
+      `SELECT p.id, p.category_id, c.name as category_name, c.slug as category_slug,
+              p.name, p.slug, p.description, p.price, p.image_url, p.is_featured,
+              p.is_active, p.low_stock_threshold
+       FROM products p
+       JOIN categories c ON c.id = p.category_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY p.is_featured DESC, p.id ASC`,
+      params
     );
 
-    const mapped = products.map((product) => {
-      const variantsRaw = variantStmt.all(region.id, product.id) as VariantStockRow[];
-      const variants = variantsRaw.map((v) => {
-        const qty = Math.max(0, v.quantity ?? 0);
-        const available = Boolean(region.is_active) && Boolean(v.is_available) && qty > 0;
+    const mapped = await Promise.all(
+      products.map(async (product) => {
+        const variantsRaw = await db.all<VariantStockRow>(
+          `SELECT pv.id, pv.product_id, pv.name, pv.sku, pv.is_active,
+                  rs.quantity, rs.is_available
+           FROM product_variants pv
+           LEFT JOIN regional_stock rs ON rs.variant_id = pv.id AND rs.region_id = ?
+           WHERE pv.product_id = ? AND pv.is_active = 1
+           ORDER BY pv.id ASC`,
+          [region.id, product.id]
+        );
+
+        const variants = variantsRaw.map((v) => {
+          const qty = Math.max(0, v.quantity ?? 0);
+          const available = Boolean(region.is_active) && Boolean(v.is_available) && qty > 0;
+          return {
+            id: v.id,
+            name: v.name,
+            sku: v.sku,
+            quantity: qty,
+            isAvailable: available,
+          };
+        });
+
+        const totalStock = variants.reduce((sum, item) => sum + (item.isAvailable ? item.quantity : 0), 0);
+        const isAvailable = Boolean(region.is_active) && variants.some((v) => v.isAvailable && v.quantity > 0);
+
         return {
-          id: v.id,
-          name: v.name,
-          sku: v.sku,
-          quantity: qty,
-          isAvailable: available,
+          id: product.id,
+          categoryId: product.category_id,
+          categoryName: product.category_name,
+          categorySlug: product.category_slug,
+          name: product.name,
+          slug: product.slug,
+          description: product.description,
+          price: product.price,
+          imageUrl: product.image_url,
+          isFeatured: Boolean(product.is_featured),
+          lowStockThreshold: product.low_stock_threshold,
+          totalStock,
+          isAvailable,
+          variants,
         };
-      });
-
-      const totalStock = variants.reduce((sum, item) => sum + (item.isAvailable ? item.quantity : 0), 0);
-      const isAvailable = Boolean(region.is_active) && variants.some((v) => v.isAvailable && v.quantity > 0);
-
-      return {
-        id: product.id,
-        categoryId: product.category_id,
-        categoryName: product.category_name,
-        categorySlug: product.category_slug,
-        name: product.name,
-        slug: product.slug,
-        description: product.description,
-        price: product.price,
-        imageUrl: product.image_url,
-        isFeatured: Boolean(product.is_featured),
-        lowStockThreshold: product.low_stock_threshold,
-        totalStock,
-        isAvailable,
-        variants,
-      };
-    });
+      })
+    );
 
     res.json({
       region: { id: region.id, slug: region.slug, name: region.name, isActive: Boolean(region.is_active) },
@@ -287,73 +288,78 @@ function serializeCustomer(row: CustomerAccountRow) {
 /**
  * Login unificado opcional: reconhece conta administrativa ou conta de cliente.
  */
-publicRouter.post('/auth/login', (req, res) => {
-  const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+publicRouter.post('/auth/login', async (req, res) => {
+  try {
+    const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  if (!identifier || !password) {
-    res.status(400).json({ error: 'Informe usuário/e-mail e senha.' });
-    return;
-  }
-
-  // 1. Verifica credenciais administrativas configuradas via variável de ambiente
-  const envPassword = process.env.ADMIN_PASSWORD?.trim();
-  if (envPassword && envPassword.length > 0 && identifier.toLowerCase() === 'admin') {
-    const expectedBuf = Buffer.from(envPassword, 'utf8');
-    const providedBuf = Buffer.from(password, 'utf8');
-    const match =
-      expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
-    if (match) {
-      const token = signAdminToken('admin');
-      res.json({ role: 'admin', token, username: 'admin' });
+    if (!identifier || !password) {
+      res.status(400).json({ error: 'Informe usuário/e-mail e senha.' });
       return;
     }
-    res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
-    return;
-  }
 
-  // 2. Verifica conta administrativa cadastrada no banco
-  const adminRow = db
-    .prepare(`SELECT id, username, password_hash, salt FROM admin_users WHERE LOWER(username) = LOWER(?)`)
-    .get(identifier) as { id: number; username: string; password_hash: string; salt: string } | undefined;
-
-  if (adminRow) {
-    if (!verifyPassword(password, adminRow.password_hash, adminRow.salt)) {
+    // 1. Verifica credenciais administrativas configuradas via variável de ambiente
+    const envPassword = process.env.ADMIN_PASSWORD?.trim();
+    if (envPassword && envPassword.length > 0 && identifier.toLowerCase() === 'admin') {
+      const expectedBuf = Buffer.from(envPassword, 'utf8');
+      const providedBuf = Buffer.from(password, 'utf8');
+      const match =
+        expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+      if (match) {
+        const token = signAdminToken('admin');
+        res.json({ role: 'admin', token, username: 'admin' });
+        return;
+      }
       res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
       return;
     }
-    const token = signAdminToken(adminRow.username);
-    res.json({ role: 'admin', token, username: adminRow.username });
-    return;
-  }
 
-  // 3. Verifica conta opcional de cliente por e-mail
-  const customerRow = db
-    .prepare(
+    // 2. Verifica conta administrativa cadastrada no banco
+    const adminRow = await db.get<{ id: number; username: string; password_hash: string; salt: string }>(
+      `SELECT id, username, password_hash, salt FROM admin_users WHERE LOWER(username) = LOWER(?)`,
+      [identifier]
+    );
+
+    if (adminRow) {
+      if (!verifyPassword(password, adminRow.password_hash, adminRow.salt)) {
+        res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
+        return;
+      }
+      const token = signAdminToken(adminRow.username);
+      res.json({ role: 'admin', token, username: adminRow.username });
+      return;
+    }
+
+    // 3. Verifica conta opcional de cliente por e-mail
+    const customerRow = await db.get<CustomerAccountRow>(
       `SELECT id, full_name, email, phone, cep, street, number, complement,
               neighborhood, city, reference, password_hash, salt
        FROM customer_accounts
-       WHERE LOWER(email) = LOWER(?)`
-    )
-    .get(identifier) as CustomerAccountRow | undefined;
+       WHERE LOWER(email) = LOWER(?)`,
+      [identifier]
+    );
 
-  if (!customerRow || !verifyPassword(password, customerRow.password_hash, customerRow.salt)) {
-    res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
-    return;
+    if (!customerRow || !verifyPassword(password, customerRow.password_hash, customerRow.salt)) {
+      res.status(401).json({ error: 'Usuário/e-mail ou senha inválidos.' });
+      return;
+    }
+
+    const token = signCustomerToken(customerRow.id, customerRow.email);
+    res.json({
+      role: 'customer',
+      token,
+      customer: serializeCustomer(customerRow),
+    });
+  } catch (error) {
+    console.error('Erro em /api/auth/login:', error);
+    res.status(500).json({ error: 'Erro ao validar credenciais.' });
   }
-
-  const token = signCustomerToken(customerRow.id, customerRow.email);
-  res.json({
-    role: 'customer',
-    token,
-    customer: serializeCustomer(customerRow),
-  });
 });
 
 /**
  * Cadastro opcional de conta de cliente para salvar endereço e acompanhar pedidos.
  */
-publicRouter.post('/auth/register', (req, res) => {
+publicRouter.post('/auth/register', async (req, res) => {
   const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const phone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
@@ -372,31 +378,35 @@ publicRouter.post('/auth/register', (req, res) => {
     return;
   }
 
-  const existing = db
-    .prepare(`SELECT id FROM customer_accounts WHERE LOWER(email) = LOWER(?)`)
-    .get(email) as { id: number } | undefined;
-  if (existing) {
-    res.status(409).json({ error: 'Já existe uma conta cadastrada com este e-mail.' });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(password);
   try {
-    const info = db
-      .prepare(
-        `INSERT INTO customer_accounts (full_name, email, phone, password_hash, salt)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(fullName, email, phone, hash, salt);
+    const existing = await db.get<{ id: number }>(
+      `SELECT id FROM customer_accounts WHERE LOWER(email) = LOWER(?)`,
+      [email]
+    );
+    if (existing) {
+      res.status(409).json({ error: 'Já existe uma conta cadastrada com este e-mail.' });
+      return;
+    }
 
-    const customerId = Number(info.lastInsertRowid);
-    const created = db
-      .prepare(
-        `SELECT id, full_name, email, phone, cep, street, number, complement,
-                neighborhood, city, reference, password_hash, salt
-         FROM customer_accounts WHERE id = ?`
-      )
-      .get(customerId) as CustomerAccountRow;
+    const { hash, salt } = hashPassword(password);
+    const info = await db.run(
+      `INSERT INTO customer_accounts (full_name, email, phone, password_hash, salt)
+       VALUES (?, ?, ?, ?, ?)`,
+      [fullName, email, phone, hash, salt]
+    );
+
+    const customerId = info.lastInsertRowid;
+    const created = await db.get<CustomerAccountRow>(
+      `SELECT id, full_name, email, phone, cep, street, number, complement,
+              neighborhood, city, reference, password_hash, salt
+       FROM customer_accounts WHERE id = ?`,
+      [customerId]
+    );
+
+    if (!created) {
+      res.status(500).json({ error: 'Não foi possível recuperar a conta criada.' });
+      return;
+    }
 
     const token = signCustomerToken(customerId, created.email);
     res.status(201).json({
@@ -413,72 +423,76 @@ publicRouter.post('/auth/register', (req, res) => {
 /**
  * Retorna perfil e histórico de pedidos do cliente autenticado.
  */
-publicRouter.get('/customer/me', requireCustomer, (req: AuthenticatedRequest, res) => {
-  const customerId = req.customerUser?.customerId;
-  if (!customerId) {
-    res.status(401).json({ error: 'Sessão inválida.' });
-    return;
-  }
+publicRouter.get('/customer/me', requireCustomer, async (req: AuthenticatedRequest, res) => {
+  try {
+    const customerId = req.customerUser?.customerId;
+    if (!customerId) {
+      res.status(401).json({ error: 'Sessão inválida.' });
+      return;
+    }
 
-  const customerRow = db
-    .prepare(
+    const customerRow = await db.get<CustomerAccountRow>(
       `SELECT id, full_name, email, phone, cep, street, number, complement,
               neighborhood, city, reference, password_hash, salt
-       FROM customer_accounts WHERE id = ?`
-    )
-    .get(customerId) as CustomerAccountRow | undefined;
+       FROM customer_accounts WHERE id = ?`,
+      [customerId]
+    );
 
-  if (!customerRow) {
-    res.status(404).json({ error: 'Conta não encontrada.' });
-    return;
-  }
+    if (!customerRow) {
+      res.status(404).json({ error: 'Conta não encontrada.' });
+      return;
+    }
 
-  const orders = db
-    .prepare(
+    const orders = await db.all<{
+      id: number;
+      order_code: string;
+      region_name: string;
+      total: number;
+      status: string;
+      created_at: string;
+    }>(
       `SELECT id, order_code, region_name, total, status, created_at
        FROM orders
        WHERE customer_account_id = ?
        ORDER BY id DESC
-       LIMIT 30`
-    )
-    .all(customerId) as Array<{
-    id: number;
-    order_code: string;
-    region_name: string;
-    total: number;
-    status: string;
-    created_at: string;
-  }>;
+       LIMIT 30`,
+      [customerId]
+    );
 
-  const itemStmt = db.prepare(
-    `SELECT product_name, variant_name, quantity, line_total
-     FROM order_items WHERE order_id = ?`
-  );
-
-  res.json({
-    customer: serializeCustomer(customerRow),
-    orders: orders.map((order) => ({
-      id: order.id,
-      orderCode: order.order_code,
-      regionName: order.region_name,
-      total: order.total,
-      status: order.status,
-      createdAt: order.created_at,
-      items: (
-        itemStmt.all(order.id) as Array<{
+    const mappedOrders = await Promise.all(
+      orders.map(async (order) => {
+        const items = await db.all<{
           product_name: string;
           variant_name: string;
           quantity: number;
           line_total: number;
-        }>
-      ).map((item) => ({
-        productName: item.product_name,
-        variantName: item.variant_name,
-        quantity: item.quantity,
-        lineTotal: item.line_total,
-      })),
-    })),
-  });
+        }>(`SELECT product_name, variant_name, quantity, line_total FROM order_items WHERE order_id = ?`, [order.id]);
+
+        return {
+          id: order.id,
+          orderCode: order.order_code,
+          regionName: order.region_name,
+          total: order.total,
+          status: order.status,
+          createdAt: order.created_at,
+          items: items.map((item) => ({
+            productName: item.product_name,
+            variantName: item.variant_name,
+            quantity: item.quantity,
+            lineTotal: item.line_total,
+          })),
+        };
+      })
+    );
+
+    res.json({
+      customer: serializeCustomer(customerRow),
+      orders: mappedOrders,
+    });
+  } catch (error) {
+    console.error('Erro em /api/customer/me:', error);
+    res.status(500).json({ error: 'Erro ao carregar dados da conta.' });
+  }
 });
 
 interface CreateOrderBody {
@@ -506,7 +520,7 @@ interface CreateOrderBody {
 /**
  * Valida, processa e persiste pedido com baixa atômica de estoque na região.
  */
-publicRouter.post('/orders', (req, res) => {
+publicRouter.post('/orders', async (req, res) => {
   try {
     const authCustomer = getOptionalCustomerFromRequest(req);
     const customerAccountId = authCustomer?.customerId ?? null;
@@ -566,16 +580,16 @@ publicRouter.post('/orders', (req, res) => {
       return;
     }
 
-    const region = db
-      .prepare(`SELECT id, slug, name, is_active, delivery_fee, delivery_time, whatsapp FROM regions WHERE slug = ?`)
-      .get(regionSlug) as RegionRow | undefined;
+    const region = await db.get<RegionRow>(
+      `SELECT id, slug, name, is_active, delivery_fee, delivery_time, whatsapp FROM regions WHERE slug = ?`,
+      [regionSlug]
+    );
 
     if (!region || !region.is_active) {
       res.status(400).json({ error: 'O atendimento nesta região está indisponível no momento.' });
       return;
     }
 
-    // Agrega quantidades por variante para evitar duplicidade no payload
     const aggregatedMap = new Map<string, { productId: number; variantId: number; quantity: number }>();
     for (const rawItem of body.items) {
       const productId = Number(rawItem.productId);
@@ -604,7 +618,7 @@ publicRouter.post('/orders', (req, res) => {
 
     const requestedItems = Array.from(aggregatedMap.values());
 
-    const tx = db.transaction(() => {
+    const receipt = await db.transaction(async (tx) => {
       const verifiedItems: Array<{
         productId: number;
         variantId: number;
@@ -615,30 +629,27 @@ publicRouter.post('/orders', (req, res) => {
         lineTotal: number;
       }> = [];
 
-      const stockStmt = db.prepare(
-        `SELECT p.id as product_id, p.name as product_name, p.price, p.is_active as product_active,
-                pv.id as variant_id, pv.name as variant_name, pv.is_active as variant_active,
-                rs.quantity as stock_qty, rs.is_available as stock_available
-         FROM products p
-         JOIN product_variants pv ON pv.product_id = p.id
-         LEFT JOIN regional_stock rs ON rs.variant_id = pv.id AND rs.region_id = ?
-         WHERE p.id = ? AND pv.id = ?`
-      );
-
       for (const reqItem of requestedItems) {
-        const row = stockStmt.get(region.id, reqItem.productId, reqItem.variantId) as
-          | {
-              product_id: number;
-              product_name: string;
-              price: number;
-              product_active: number;
-              variant_id: number;
-              variant_name: string;
-              variant_active: number;
-              stock_qty: number | null;
-              stock_available: number | null;
-            }
-          | undefined;
+        const row = await tx.get<{
+          product_id: number;
+          product_name: string;
+          price: number;
+          product_active: number;
+          variant_id: number;
+          variant_name: string;
+          variant_active: number;
+          stock_qty: number | null;
+          stock_available: number | null;
+        }>(
+          `SELECT p.id as product_id, p.name as product_name, p.price, p.is_active as product_active,
+                  pv.id as variant_id, pv.name as variant_name, pv.is_active as variant_active,
+                  rs.quantity as stock_qty, rs.is_available as stock_available
+           FROM products p
+           JOIN product_variants pv ON pv.product_id = p.id
+           LEFT JOIN regional_stock rs ON rs.variant_id = pv.id AND rs.region_id = ?
+           WHERE p.id = ? AND pv.id = ?`,
+          [region.id, reqItem.productId, reqItem.variantId]
+        );
 
         if (!row || !row.product_active || !row.variant_active) {
           throw new Error('PRODUCT_UNAVAILABLE');
@@ -666,24 +677,21 @@ publicRouter.post('/orders', (req, res) => {
       const total = subtotal;
 
       const formattedCep = `${cepDigits.slice(0, 5)}-${cepDigits.slice(5)}`;
-      const customerRes = db
-        .prepare(
-          `INSERT INTO customers (full_name, phone, cep, street, number, complement, neighborhood, city, reference)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(fullName, phone, formattedCep, street, number, complement, neighborhood, city, reference);
-      const customerId = Number(customerRes.lastInsertRowid);
+      const customerRes = await tx.run(
+        `INSERT INTO customers (full_name, phone, cep, street, number, complement, neighborhood, city, reference)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [fullName, phone, formattedCep, street, number, complement, neighborhood, city, reference]
+      );
+      const customerId = customerRes.lastInsertRowid;
 
       const orderCode = `RW-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      const orderRes = db
-        .prepare(
-          `INSERT INTO orders (
-             order_code, customer_id, customer_account_id, region_id, region_name, customer_name, customer_phone,
-             cep, street, number, complement, neighborhood, city, reference,
-             subtotal, delivery_fee, total, status, notes, age_confirmed
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Recebido', ?, 1)`
-        )
-        .run(
+      const orderRes = await tx.run(
+        `INSERT INTO orders (
+           order_code, customer_id, customer_account_id, region_id, region_name, customer_name, customer_phone,
+           cep, street, number, complement, neighborhood, city, reference,
+           subtotal, delivery_fee, total, status, notes, age_confirmed
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Recebido', ?, 1)`,
+        [
           orderCode,
           customerId,
           customerAccountId,
@@ -701,53 +709,34 @@ publicRouter.post('/orders', (req, res) => {
           subtotal,
           deliveryFee,
           total,
-          notes
-        );
-      const orderId = Number(orderRes.lastInsertRowid);
+          notes,
+        ]
+      );
+      const orderId = orderRes.lastInsertRowid;
 
       if (customerAccountId) {
-        db.prepare(
+        await tx.run(
           `UPDATE customer_accounts
            SET full_name = ?, phone = ?, cep = ?, street = ?, number = ?,
                complement = ?, neighborhood = ?, city = ?, reference = ?
-           WHERE id = ?`
-        ).run(
-          fullName,
-          phone,
-          formattedCep,
-          street,
-          number,
-          complement,
-          neighborhood,
-          city,
-          reference,
-          customerAccountId
+           WHERE id = ?`,
+          [fullName, phone, formattedCep, street, number, complement, neighborhood, city, reference, customerAccountId]
         );
       }
 
-      const insertOrderItem = db.prepare(
-        `INSERT INTO order_items (order_id, product_id, variant_id, product_name, variant_name, unit_price, quantity, line_total)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      const decrementStock = db.prepare(
-        `UPDATE regional_stock
-         SET quantity = quantity - ?,
-             is_available = CASE WHEN (quantity - ?) > 0 THEN is_available ELSE 0 END
-         WHERE region_id = ? AND variant_id = ?`
-      );
-
       for (const item of verifiedItems) {
-        insertOrderItem.run(
-          orderId,
-          item.productId,
-          item.variantId,
-          item.productName,
-          item.variantName,
-          item.unitPrice,
-          item.quantity,
-          item.lineTotal
+        await tx.run(
+          `INSERT INTO order_items (order_id, product_id, variant_id, product_name, variant_name, unit_price, quantity, line_total)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [orderId, item.productId, item.variantId, item.productName, item.variantName, item.unitPrice, item.quantity, item.lineTotal]
         );
-        decrementStock.run(item.quantity, item.quantity, region.id, item.variantId);
+        await tx.run(
+          `UPDATE regional_stock
+           SET quantity = quantity - ?,
+               is_available = CASE WHEN (quantity - ?) > 0 THEN is_available ELSE 0 END
+           WHERE region_id = ? AND variant_id = ?`,
+          [item.quantity, item.quantity, region.id, item.variantId]
+        );
       }
 
       return {
@@ -776,7 +765,6 @@ publicRouter.post('/orders', (req, res) => {
       };
     });
 
-    const receipt = tx();
     res.status(201).json({ order: receipt });
   } catch (error) {
     const message = error instanceof Error ? error.message : '';
