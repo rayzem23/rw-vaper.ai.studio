@@ -36,6 +36,16 @@ export function createApiApp() {
     app.use('/uploads', express.static(uploadsDir));
   }
 
+  // Endpoint de diagnóstico rápido para validar roteamento na Vercel
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
+      databaseConfigured: Boolean(process.env.TURSO_DATABASE_URL?.trim()) || !process.env.VERCEL,
+      blobConfigured: Boolean(process.env.BLOB_READ_WRITE_TOKEN?.trim()),
+    });
+  });
+
   // Garante inicialização do banco antes de processar qualquer rota /api
   app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
     try {

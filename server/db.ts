@@ -98,7 +98,9 @@ async function createTursoAdapter(url: string, authToken?: string): Promise<DbAd
 }
 
 async function createLocalSqliteAdapter(): Promise<DbAdapter> {
-  const { default: Database } = await import('better-sqlite3');
+  const localDriver = 'better-sqlite3';
+  const mod = (await import(/* @vite-ignore */ localDriver)) as { default: typeof BetterSqlite3 };
+  const Database = mod.default;
   const dataDir = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
