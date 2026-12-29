@@ -26,25 +26,22 @@ export function AdminAuthGate({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const checkStatus = async () => {
+    setLoadingStatus(true);
+    setError(null);
+    try {
+      const res = await api.getAdminAuthStatus();
+      setNeedsSetup(res.needsSetup);
+      setUsesEnvOverride(res.usesEnvOverride);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao verificar estado da autenticação.');
+    } finally {
+      setLoadingStatus(false);
+    }
+  };
+
   useEffect(() => {
-    let active = true;
-    api
-      .getAdminAuthStatus()
-      .then((res) => {
-        if (!active) return;
-        setNeedsSetup(res.needsSetup);
-        setUsesEnvOverride(res.usesEnvOverride);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Erro ao verificar estado da autenticação.');
-      })
-      .finally(() => {
-        if (active) setLoadingStatus(false);
-      });
-    return () => {
-      active = false;
-    };
+    void checkStatus();
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -109,13 +106,27 @@ export function AdminAuthGate({
         ) : (
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             {error && (
-              <div className="flex items-start gap-2 rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 p-3 text-xs text-red-200">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
-                <span>{error}</span>
+              <div className="space-y-2 rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/10 p-3 text-xs text-red-200">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#EF4444]" />
+                  <span>{error}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void checkStatus()}
+                  className="text-[11px] font-semibold text-white underline"
+                >
+                  Tentar verificar novamente
+                </button>
               </div>
             )}
 
-            {!usesEnvOverride && (
+            {usesEnvOverride ? (
+              <p className="rounded-lg border border-white/10 bg-[#09090B] px-3 py-2 text-[11px] text-[#A1A1AA]">
+                Acesso protegido pela senha configurada na variável <strong className="text-white">ADMIN_PASSWORD</strong>{' '}
+                do servidor.
+              </p>
+            ) : (
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-[#FAFAFA]">Usuário</label>
                 <input

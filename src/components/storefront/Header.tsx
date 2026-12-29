@@ -1,7 +1,8 @@
-import { Headphones, MapPin, Menu, ShieldCheck, ShoppingBag, X } from 'lucide-react';
+import { Check, Gift, Headphones, MapPin, Menu, ShoppingBag, Snowflake, X } from 'lucide-react';
 import { useState } from 'react';
 import type { Region } from '../../types/store';
 import { BrandWordmark } from '../BrandWordmark';
+import { HolidayLights } from '../HolidayLights';
 
 interface HeaderProps {
   logoUrl: string;
@@ -27,6 +28,17 @@ export function Header({
   onOpenSupport,
 }: HeaderProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [copiedPromo, setCopiedPromo] = useState(false);
+
+  const handleCopyPromo = async () => {
+    try {
+      await navigator.clipboard.writeText('NATAL10');
+      setCopiedPromo(true);
+      setTimeout(() => setCopiedPromo(false), 2400);
+    } catch {
+      // Fallback silencioso
+    }
+  };
 
   const handleScrollTo = (id: string) => {
     setMobileMenuOpen(false);
@@ -41,7 +53,28 @@ export function Header({
   };
 
   return (
-    <header className="sticky top-0 z-40 border-b border-white/10 bg-[#121216]/95 backdrop-blur-md">
+    <header className="sticky top-0 z-40 border-b border-sky-100/20 bg-gradient-to-r from-[#0F1F1B]/95 via-[#0B1222]/95 to-[#220E16]/95 backdrop-blur-md">
+      {/* Faixa festiva de Natal com cupom clicável */}
+      {activeView === 'store' && (
+        <div className="border-b border-[#F5C451]/25 bg-gradient-to-r from-[#7F1D1D] via-[#065F46] to-[#7F1D1D] px-3 py-1.5 text-center text-[11px] font-medium text-white sm:text-xs">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-x-2 gap-y-1">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#FDE68A]">
+              <Gift className="h-3.5 w-3.5" />
+              <span>Especial de Natal!</span>
+            </span>
+            <span className="text-white/90">Use o cupom</span>
+            <button
+              type="button"
+              onClick={() => void handleCopyPromo()}
+              className="inline-flex items-center gap-1 rounded border border-[#FDE68A]/60 bg-black/25 px-2 py-0.5 font-mono text-[11px] font-bold tracking-wider text-[#FDE68A] transition-colors hover:bg-black/45"
+            >
+              {copiedPromo ? <Check className="h-3 w-3 text-emerald-300" /> : <Snowflake className="h-3 w-3" />}
+              <span>{copiedPromo ? 'COPIADO!' : 'NATAL10'}</span>
+            </button>
+            <span className="hidden text-white/90 sm:inline">para 10% OFF acima de R$ 100</span>
+          </div>
+        </div>
+      )}
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-2 px-3 sm:h-[72px] sm:gap-4 sm:px-6 lg:gap-8">
         {/* Zona 1: Logotipo original preservando proporções */}
         <button
@@ -76,16 +109,6 @@ export function Header({
             className="whitespace-nowrap shrink-0 transition-colors hover:text-white"
           >
             Atendimento
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigateView(activeView === 'admin' ? 'store' : 'admin')}
-            className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-              activeView === 'admin' ? 'font-semibold text-[#DC2626]' : 'hover:text-white'
-            }`}
-          >
-            <ShieldCheck className="h-4 w-4" />
-            <span>Painel Admin</span>
           </button>
           {activeView === 'admin' && (
             <button
@@ -165,22 +188,22 @@ export function Header({
             >
               Atendimento
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                onNavigateView(activeView === 'admin' ? 'store' : 'admin');
-              }}
-              className={`flex h-11 items-center gap-2 rounded-lg px-3 text-left text-sm font-medium hover:bg-white/5 ${
-                activeView === 'admin' ? 'text-[#DC2626]' : 'text-[#FAFAFA]'
-              }`}
-            >
-              <ShieldCheck className="h-4 w-4" />
-              <span>{activeView === 'admin' ? 'Voltar à Loja' : 'Painel Admin'}</span>
-            </button>
+            {activeView === 'admin' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onNavigateView('store');
+                }}
+                className="flex h-11 items-center rounded-lg px-3 text-left text-sm font-medium text-[#DC2626] hover:bg-white/5"
+              >
+                Voltar à Loja
+              </button>
+            )}
           </div>
         </div>
       )}
+      <HolidayLights />
     </header>
   );
 }

@@ -2,6 +2,7 @@ import type { Client, InValue } from '@libsql/client/web';
 import type BetterSqlite3 from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import { applyHolidayFlavorPackOnce } from './flavorPack.ts';
 
 export interface DbRunResult {
   lastInsertRowid: number;
@@ -322,14 +323,38 @@ export async function initDatabase(): Promise<void> {
       city TEXT NOT NULL,
       reference TEXT NOT NULL DEFAULT '',
       subtotal REAL NOT NULL,
+      discount_amount REAL NOT NULL DEFAULT 0,
+      coupon_code TEXT NOT NULL DEFAULT '',
       delivery_fee REAL NOT NULL,
       total REAL NOT NULL,
       status TEXT NOT NULL DEFAULT 'Recebido',
       notes TEXT NOT NULL DEFAULT '',
       age_confirmed INTEGER NOT NULL DEFAULT 1,
+      payment_method TEXT NOT NULL DEFAULT 'pix',
+      payment_status TEXT NOT NULL DEFAULT 'Aguardando pagamento',
+      card_type TEXT NOT NULL DEFAULT '',
+      card_installments INTEGER NOT NULL DEFAULT 1,
+      card_brand TEXT NOT NULL DEFAULT '',
+      card_channel TEXT NOT NULL DEFAULT '',
+      pix_payload TEXT NOT NULL DEFAULT '',
+      pix_txid TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (customer_id) REFERENCES customers(id),
       FOREIGN KEY (region_id) REFERENCES regions(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS coupons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT NOT NULL UNIQUE,
+      description TEXT NOT NULL DEFAULT '',
+      discount_type TEXT NOT NULL DEFAULT 'percent',
+      discount_value REAL NOT NULL,
+      min_order_value REAL NOT NULL DEFAULT 0,
+      max_uses INTEGER,
+      used_count INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
     CREATE TABLE IF NOT EXISTS order_items (
@@ -366,11 +391,46 @@ export async function initDatabase(): Promise<void> {
   `);
 
   const orderColumns = await db.all<{ name: string }>(`PRAGMA table_info(orders)`);
-  if (!orderColumns.some((col) => col.name === 'customer_account_id')) {
-    await db.exec(`ALTER TABLE orders ADD COLUMN customer_account_id INTEGER`);
+  const existingOrderCols = new Set(orderColumns.map((col) => col.name));
+  const orderMigrations: Array<[string, string]> = [
+    ['customer_account_id', `ALTER TABLE orders ADD COLUMN customer_account_id INTEGER`],
+    ['payment_method', `ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'pix'`],
+    ['payment_status', `ALTER TABLE orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'Aguardando pagamento'`],
+    ['card_type', `ALTER TABLE orders ADD COLUMN card_type TEXT NOT NULL DEFAULT ''`],
+    ['card_installments', `ALTER TABLE orders ADD COLUMN card_installments INTEGER NOT NULL DEFAULT 1`],
+    ['card_brand', `ALTER TABLE orders ADD COLUMN card_brand TEXT NOT NULL DEFAULT ''`],
+    ['card_channel', `ALTER TABLE orders ADD COLUMN card_channel TEXT NOT NULL DEFAULT ''`],
+    ['pix_payload', `ALTER TABLE orders ADD COLUMN pix_payload TEXT NOT NULL DEFAULT ''`],
+    ['pix_txid', `ALTER TABLE orders ADD COLUMN pix_txid TEXT NOT NULL DEFAULT ''`],
+    ['coupon_code', `ALTER TABLE orders ADD COLUMN coupon_code TEXT NOT NULL DEFAULT ''`],
+    ['discount_amount', `ALTER TABLE orders ADD COLUMN discount_amount REAL NOT NULL DEFAULT 0`],
+  ];
+  for (const [colName, sql] of orderMigrations) {
+    if (!existingOrderCols.has(colName)) {
+      await db.exec(sql);
+    }
   }
 
   await seedInitialData();
+  await applyHolidayFlavorPackOnce(db);
+
+  // Semeia um cupom inicial de Natal uma única vez caso a loja ainda não tenha cupons
+  const couponSeedFlag = await db.get<{ value: string }>(
+    `SELECT value FROM store_settings WHERE key = 'coupons_holiday_seed_v1'`
+  );
+  if (couponSeedFlag?.value !== '1') {
+    const existingCount = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM coupons`);
+    if ((existingCount?.c ?? 0) === 0) {
+      await db.run(
+        `INSERT OR IGNORE INTO coupons (code, description, discount_type, discount_value, min_order_value, max_uses, is_active)
+         VALUES ('NATAL10', 'Desconto Especial de Natal (10% OFF)', 'percent', 10, 100, NULL, 1)`
+      );
+    }
+    await db.run(
+      `INSERT INTO store_settings (key, value, updated_at) VALUES ('coupons_holiday_seed_v1', '1', datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')`
+    );
+  }
 }
 
 export async function ensureDatabaseInitialized(): Promise<void> {
@@ -422,6 +482,20 @@ async function seedInitialData(): Promise<void> {
     await db.run(
       `UPDATE store_settings SET value = '/assets/aistudio/Logo_RW_Vaper_em_Vermelho_Met_lico_b43d7a54.png' WHERE key = 'logo_url'`
     );
+  }
+
+  const paymentDefaults: Array<[string, string]> = [
+    ['pix_key_type', 'evp'],
+    ['pix_key', ''],
+    ['pix_receiver_name', 'RW VAPER'],
+    ['pix_city', 'RECIFE'],
+    ['card_enabled', '1'],
+    ['card_mode', 'delivery'],
+    ['card_payment_link', ''],
+    ['card_max_installments', '6'],
+  ];
+  for (const [key, value] of paymentDefaults) {
+    await db.run(`INSERT OR IGNORE INTO store_settings (key, value) VALUES (?, ?)`, [key, value]);
   }
 
   const regionCount = (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM regions`)) ?? { c: 0 };

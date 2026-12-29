@@ -2,6 +2,7 @@ import { CheckCircle2, Info } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AdminAuthGate } from './components/admin/AdminAuthGate';
 import { AdminDashboardView } from './components/admin/AdminDashboardView';
+import { SnowfallOverlay } from './components/SnowfallOverlay';
 import { CartDrawer } from './components/storefront/CartDrawer';
 import { CheckoutModal } from './components/storefront/CheckoutModal';
 import { Header } from './components/storefront/Header';
@@ -11,14 +12,26 @@ import { StorefrontView } from './components/storefront/StorefrontView';
 import { SupportDrawer } from './components/storefront/SupportDrawer';
 import { api } from './services/api';
 import type {
+  AppliedCoupon,
   CartItem,
   Category,
   OrderReceipt,
+  PaymentConfig,
   Product,
   ProductVariant,
   Region,
   StoreSettings,
 } from './types/store';
+
+const DEFAULT_PAYMENT_CONFIG: PaymentConfig = {
+  pixConfigured: false,
+  pixReceiverName: 'RW VAPER',
+  pixCity: 'RECIFE',
+  cardEnabled: true,
+  cardMode: 'delivery',
+  cardPaymentLink: '',
+  cardMaxInstallments: 6,
+};
 
 const DEFAULT_SETTINGS: StoreSettings = {
   brand_name: 'RW VAPER',
@@ -31,6 +44,7 @@ const DEFAULT_SETTINGS: StoreSettings = {
 
 export default function App() {
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
+  const [paymentConfig, setPaymentConfig] = useState<PaymentConfig>(DEFAULT_PAYMENT_CONFIG);
   const [regions, setRegions] = useState<Region[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [bootstrapLoading, setBootstrapLoading] = useState<boolean>(true);
@@ -52,6 +66,7 @@ export default function App() {
 
   // Carrinho & Modais
   const [cart, setCart] = useState<CartItem[]>([]);
+  const [appliedCoupon, setAppliedCoupon] = useState<AppliedCoupon | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
@@ -70,6 +85,9 @@ export default function App() {
     try {
       const data = await api.getBootstrap();
       setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
+      if (data.paymentConfig) {
+        setPaymentConfig({ ...DEFAULT_PAYMENT_CONFIG, ...data.paymentConfig });
+      }
       setRegions(data.regions);
       setCategories(data.categories);
     } catch (err) {
@@ -192,8 +210,30 @@ export default function App() {
     setCart((prev) => prev.filter((item) => !(item.productId === productId && item.variantId === variantId)));
   };
 
+  useEffect(() => {
+    if (!appliedCoupon) return;
+    if (cart.length === 0) {
+      setAppliedCoupon(null);
+      return;
+    }
+    const subtotal = cart.reduce((acc, item) => acc + item.price * item.quantity, 0);
+    if (subtotal < appliedCoupon.minOrderValue) {
+      setAppliedCoupon(null);
+      showToast(`Cupom ${appliedCoupon.code} removido: valor abaixo do mínimo.`, 'info');
+      return;
+    }
+    const nextDiscount =
+      appliedCoupon.discountType === 'percent'
+        ? Math.min(subtotal, Math.round(subtotal * (appliedCoupon.discountValue / 100) * 100) / 100)
+        : Math.min(subtotal, Math.round(appliedCoupon.discountValue * 100) / 100);
+    if (Math.abs(nextDiscount - appliedCoupon.discountAmount) > 0.001) {
+      setAppliedCoupon((prev) => (prev ? { ...prev, discountAmount: nextDiscount } : null));
+    }
+  }, [cart, appliedCoupon, showToast]);
+
   const handleOrderSuccess = (_receipt: OrderReceipt) => {
     setCart([]);
+    setAppliedCoupon(null);
     void loadProducts(activeRegionSlug);
   };
 
@@ -207,7 +247,8 @@ export default function App() {
   const totalCartItems = cart.reduce((acc, item) => acc + item.quantity, 0);
 
   return (
-    <div className="min-h-screen bg-[#09090B] text-[#FAFAFA]">
+    <div className="relative min-h-screen bg-[#070B14] text-[#F8FAFC]">
+      <SnowfallOverlay />
       <Header
         logoUrl={settings.logo_url}
         brandName={settings.brand_name}
@@ -286,6 +327,12 @@ export default function App() {
         isOpen={cartOpen}
         items={cart}
         selectedRegion={selectedRegion}
+        appliedCoupon={appliedCoupon}
+        onApplyCoupon={(coupon) => {
+          setAppliedCoupon(coupon);
+          showToast(`Cupom ${coupon.code} aplicado com sucesso!`);
+        }}
+        onRemoveCoupon={() => setAppliedCoupon(null)}
         onClose={() => setCartOpen(false)}
         onUpdateQuantity={handleUpdateCartQuantity}
         onRemoveItem={handleRemoveCartItem}
@@ -299,6 +346,13 @@ export default function App() {
         isOpen={checkoutOpen}
         items={cart}
         selectedRegion={selectedRegion}
+        paymentConfig={paymentConfig}
+        appliedCoupon={appliedCoupon}
+        onApplyCoupon={(coupon) => {
+          setAppliedCoupon(coupon);
+          showToast(`Cupom ${coupon.code} aplicado com sucesso!`);
+        }}
+        onRemoveCoupon={() => setAppliedCoupon(null)}
         onClose={() => setCheckoutOpen(false)}
         onOrderSuccess={handleOrderSuccess}
       />

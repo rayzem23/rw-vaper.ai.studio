@@ -6,6 +6,47 @@ export interface StoreSettings {
   legal_notice: string;
 }
 
+export type PixKeyType = 'cpf' | 'cnpj' | 'email' | 'phone' | 'evp';
+export type PaymentMethod = 'pix' | 'card';
+export type PaymentStatus = 'Aguardando pagamento' | 'Pago' | 'Estornado';
+export type CardMode = 'delivery' | 'link' | 'both';
+
+export interface PaymentConfig {
+  pixConfigured: boolean;
+  pixReceiverName: string;
+  pixCity: string;
+  cardEnabled: boolean;
+  cardMode: CardMode;
+  cardPaymentLink: string;
+  cardMaxInstallments: number;
+}
+
+export interface AdminPaymentSettings {
+  pixKeyType: PixKeyType;
+  pixKey: string;
+  pixReceiverName: string;
+  pixCity: string;
+  cardEnabled: boolean;
+  cardMode: CardMode;
+  cardPaymentLink: string;
+  cardMaxInstallments: number;
+}
+
+export interface OrderPaymentReceipt {
+  method: PaymentMethod;
+  status: PaymentStatus;
+  pixPayload: string;
+  pixKey: string;
+  pixReceiverName: string;
+  pixCity: string;
+  pixTxid: string;
+  cardType: string;
+  cardInstallments: number;
+  cardBrand: string;
+  cardChannel: string;
+  cardPaymentLink: string;
+}
+
 export interface Region {
   id: number;
   slug: string;
@@ -77,6 +118,32 @@ export interface CustomerFormValues {
   reference: string;
 }
 
+export type DiscountType = 'percent' | 'fixed';
+
+export interface AppliedCoupon {
+  id: number;
+  code: string;
+  description: string;
+  discountType: DiscountType;
+  discountValue: number;
+  minOrderValue: number;
+  discountAmount: number;
+}
+
+export interface AdminCoupon {
+  id: number;
+  code: string;
+  description: string;
+  discountType: DiscountType;
+  discountValue: number;
+  minOrderValue: number;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
 export interface OrderReceipt {
   id: number;
   orderCode: string;
@@ -94,9 +161,12 @@ export interface OrderReceipt {
     lineTotal: number;
   }>;
   subtotal: number;
+  discountAmount?: number;
+  couponCode?: string;
   deliveryFee: number;
   total: number;
   status: string;
+  payment: OrderPaymentReceipt;
   createdAt: string;
 }
 
@@ -178,10 +248,19 @@ export interface AdminOrder {
   city: string;
   reference: string;
   subtotal: number;
+  discount_amount?: number;
+  coupon_code?: string;
   delivery_fee: number;
   total: number;
   status: string;
   notes: string;
+  payment_method: PaymentMethod;
+  payment_status: PaymentStatus;
+  card_type: string;
+  card_installments: number;
+  card_brand: string;
+  card_channel: string;
+  pix_txid: string;
   created_at: string;
   items: Array<{
     id: number;

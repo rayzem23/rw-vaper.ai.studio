@@ -1,11 +1,18 @@
 import type {
+  AdminCoupon,
   AdminDashboardData,
   AdminOrder,
+  AdminPaymentSettings,
   AdminProduct,
+  AppliedCoupon,
   AuditLogEntry,
   Category,
   CustomerFormValues,
+  DiscountType,
   OrderReceipt,
+  PaymentConfig,
+  PaymentMethod,
+  PaymentStatus,
   Product,
   Region,
   StoreSettings,
@@ -36,7 +43,12 @@ async function requestJson<T>(url: string, options: RequestInit = {}, token?: st
 export const api = {
   // Rotas públicas
   getBootstrap: () =>
-    requestJson<{ settings: StoreSettings; regions: Region[]; categories: Category[] }>('/api/bootstrap'),
+    requestJson<{
+      settings: StoreSettings;
+      paymentConfig: PaymentConfig;
+      regions: Region[];
+      categories: Category[];
+    }>('/api/bootstrap'),
 
   getProducts: (params: { region: string; category?: string; q?: string; featured?: boolean }) => {
     const query = new URLSearchParams({ region: params.region });
@@ -51,11 +63,28 @@ export const api = {
       `/api/cep/${cep.replace(/\D/g, '')}`
     ),
 
+  validateCoupon: (payload: {
+    code: string;
+    items: Array<{ productId: number; quantity: number }>;
+  }) =>
+    requestJson<{ coupon: AppliedCoupon; subtotal: number; total: number }>('/api/coupons/validate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   createOrder: (payload: {
     regionSlug: string;
     ageConfirmed: boolean;
+    couponCode?: string;
     customer: CustomerFormValues;
     notes: string;
+    payment: {
+      method: PaymentMethod;
+      cardType?: 'Crédito' | 'Débito';
+      installments?: number;
+      cardBrand?: string;
+      cardChannel?: 'Maquininha na entrega' | 'Link de pagamento';
+    };
     items: Array<{ productId: number; variantId: number; quantity: number }>;
   }) =>
     requestJson<{ order: OrderReceipt }>('/api/orders', {
@@ -191,6 +220,30 @@ export const api = {
       token
     ),
 
+  updateOrderPaymentStatus: (token: string, id: number, paymentStatus: PaymentStatus) =>
+    requestJson<{ ok: boolean }>(
+      `/api/admin/orders/${id}/payment-status`,
+      { method: 'PATCH', body: JSON.stringify({ paymentStatus }) },
+      token
+    ),
+
+  getPaymentSettings: (token: string) =>
+    requestJson<{ paymentSettings: AdminPaymentSettings }>('/api/admin/payment-settings', {}, token),
+
+  updatePaymentSettings: (token: string, payload: AdminPaymentSettings) =>
+    requestJson<{ ok: boolean; paymentSettings: AdminPaymentSettings }>(
+      '/api/admin/payment-settings',
+      { method: 'PUT', body: JSON.stringify(payload) },
+      token
+    ),
+
+  previewPixQr: (token: string, payload: { pixKeyType: string; pixKey: string; pixReceiverName: string; pixCity: string; amount: number }) =>
+    requestJson<{ payload: string; normalizedKey: string }>(
+      '/api/admin/payment-settings/pix-preview',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
   getAuditLogs: (token: string) => requestJson<{ logs: AuditLogEntry[] }>('/api/admin/audit-logs', {}, token),
 
   getSettings: (token: string) => requestJson<{ settings: StoreSettings }>('/api/admin/settings', {}, token),
@@ -201,4 +254,52 @@ export const api = {
       { method: 'PUT', body: JSON.stringify(payload) },
       token
     ),
+
+  getAdminCoupons: (token: string) =>
+    requestJson<{ coupons: AdminCoupon[] }>('/api/admin/coupons', {}, token),
+
+  createAdminCoupon: (
+    token: string,
+    payload: {
+      code: string;
+      description: string;
+      discountType: DiscountType;
+      discountValue: number;
+      minOrderValue: number;
+      maxUses: number | null;
+      expiresAt: string;
+      isActive: boolean;
+    }
+  ) =>
+    requestJson<{ coupon: AdminCoupon }>(
+      '/api/admin/coupons',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    ),
+
+  updateAdminCoupon: (
+    token: string,
+    id: number,
+    payload: {
+      code: string;
+      description: string;
+      discountType: DiscountType;
+      discountValue: number;
+      minOrderValue: number;
+      maxUses: number | null;
+      expiresAt: string;
+      isActive: boolean;
+    }
+  ) =>
+    requestJson<{ coupon: AdminCoupon }>(
+      `/api/admin/coupons/${id}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+      token
+    ),
+
+  toggleAdminCoupon: (token: string, id: number) =>
+    requestJson<{ isActive: boolean }>(`/api/admin/coupons/${id}/toggle`, { method: 'PATCH' }, token),
+
+  deleteAdminCoupon: (token: string, id: number) =>
+    requestJson<{ ok: boolean }>(`/api/admin/coupons/${id}`, { method: 'DELETE' }, token),
 };

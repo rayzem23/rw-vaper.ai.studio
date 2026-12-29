@@ -13,6 +13,8 @@ import {
   verifyPassword,
 } from '../auth.ts';
 import { db, recordAuditLog } from '../db.ts';
+import { COUPON_CODE_REGEX, normalizeCouponCode, roundMoney, type CouponRow } from '../utils/coupons.ts';
+import { buildPixBrCode, sanitizePixKeyType, validateHttpsPaymentUrl } from '../utils/pix.ts';
 
 export const adminRouter = Router();
 
@@ -933,6 +935,183 @@ adminRouter.patch('/orders/:id/status', async (req: AuthenticatedRequest, res) =
   }
 });
 
+const ALLOWED_PAYMENT_STATUS = new Set(['Aguardando pagamento', 'Pago', 'Estornado']);
+
+adminRouter.patch('/orders/:id/payment-status', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de pedido inválido.' });
+      return;
+    }
+
+    const paymentStatus = typeof req.body?.paymentStatus === 'string' ? req.body.paymentStatus.trim() : '';
+    if (!ALLOWED_PAYMENT_STATUS.has(paymentStatus)) {
+      res.status(400).json({ error: 'Status de pagamento inválido.' });
+      return;
+    }
+
+    const order = await db.get<{ id: number; order_code: string }>(`SELECT id, order_code FROM orders WHERE id = ?`, [
+      id,
+    ]);
+    if (!order) {
+      res.status(404).json({ error: 'Pedido não encontrado.' });
+      return;
+    }
+
+    await db.run(`UPDATE orders SET payment_status = ? WHERE id = ?`, [paymentStatus, id]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'PAYMENT_STATUS',
+      'order',
+      id,
+      `Pagamento do pedido ${order.order_code} alterado para "${paymentStatus}".`
+    );
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro ao atualizar status de pagamento:', error);
+    res.status(500).json({ error: 'Erro ao atualizar status de pagamento.' });
+  }
+});
+
+const ALLOWED_CARD_MODES = new Set(['delivery', 'link', 'both']);
+
+function mapAdminPaymentSettings(raw: Record<string, string>) {
+  const pixKeyType = sanitizePixKeyType(raw.pix_key_type);
+  const cardModeRaw = (raw.card_mode ?? 'delivery').trim();
+  const cardMode = ALLOWED_CARD_MODES.has(cardModeRaw) ? cardModeRaw : 'delivery';
+  const parsedInst = Number.parseInt(raw.card_max_installments ?? '6', 10);
+  const cardMaxInstallments = Number.isFinite(parsedInst) ? Math.max(1, Math.min(12, parsedInst)) : 6;
+
+  return {
+    pixKeyType,
+    pixKey: (raw.pix_key ?? '').trim(),
+    pixReceiverName: (raw.pix_receiver_name ?? 'RW VAPER').trim() || 'RW VAPER',
+    pixCity: (raw.pix_city ?? 'RECIFE').trim() || 'RECIFE',
+    cardEnabled: raw.card_enabled !== '0',
+    cardMode,
+    cardPaymentLink: validateHttpsPaymentUrl(raw.card_payment_link ?? ''),
+    cardMaxInstallments,
+  };
+}
+
+/**
+ * Configurações de pagamento (Pix e Cartão via maquininha ou link externo seguro).
+ */
+adminRouter.get('/payment-settings', async (_req, res) => {
+  try {
+    const rows = await db.all<{ key: string; value: string }>(`SELECT key, value FROM store_settings`);
+    const raw = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+    res.json({ paymentSettings: mapAdminPaymentSettings(raw) });
+  } catch (error) {
+    console.error('Erro em GET /api/admin/payment-settings:', error);
+    res.status(500).json({ error: 'Erro ao carregar configurações de pagamento.' });
+  }
+});
+
+adminRouter.put('/payment-settings', async (req: AuthenticatedRequest, res) => {
+  try {
+    const pixKeyType = sanitizePixKeyType(req.body?.pixKeyType);
+    const pixKey = typeof req.body?.pixKey === 'string' ? req.body.pixKey.trim().slice(0, 140) : '';
+    const pixReceiverName =
+      (typeof req.body?.pixReceiverName === 'string' ? req.body.pixReceiverName.trim() : 'RW VAPER').slice(0, 60) ||
+      'RW VAPER';
+    const pixCity =
+      (typeof req.body?.pixCity === 'string' ? req.body.pixCity.trim() : 'RECIFE').slice(0, 40) || 'RECIFE';
+    const cardEnabled = req.body?.cardEnabled === false ? '0' : '1';
+    const rawMode = typeof req.body?.cardMode === 'string' ? req.body.cardMode.trim() : 'delivery';
+    const cardMode = ALLOWED_CARD_MODES.has(rawMode) ? rawMode : 'delivery';
+    const rawLink = typeof req.body?.cardPaymentLink === 'string' ? req.body.cardPaymentLink.trim() : '';
+
+    if (rawLink && !validateHttpsPaymentUrl(rawLink)) {
+      res.status(400).json({ error: 'O link de pagamento deve começar com https://' });
+      return;
+    }
+
+    const cardPaymentLink = validateHttpsPaymentUrl(rawLink);
+    if ((cardMode === 'link' || cardMode === 'both') && !cardPaymentLink) {
+      res.status(400).json({
+        error: 'Informe um link externo HTTPS válido para habilitar a opção de link de pagamento.',
+      });
+      return;
+    }
+
+    const instRaw = Number(req.body?.cardMaxInstallments ?? 6);
+    const cardMaxInstallments = String(Number.isFinite(instRaw) ? Math.max(1, Math.min(12, Math.floor(instRaw))) : 6);
+
+    const pairs: Array<[string, string]> = [
+      ['pix_key_type', pixKeyType],
+      ['pix_key', pixKey],
+      ['pix_receiver_name', pixReceiverName],
+      ['pix_city', pixCity],
+      ['card_enabled', cardEnabled],
+      ['card_mode', cardMode],
+      ['card_payment_link', cardPaymentLink],
+      ['card_max_installments', cardMaxInstallments],
+    ];
+
+    await db.transaction(async (tx) => {
+      for (const [key, value] of pairs) {
+        await tx.run(
+          `INSERT INTO store_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+          [key, value]
+        );
+      }
+      await recordAuditLog(
+        req.adminUser?.username || 'admin',
+        'UPDATE',
+        'payment_settings',
+        null,
+        `Configurações de pagamento atualizadas (Pix: ${pixKey ? 'Configurado' : 'Pendente'}, Cartão: ${
+          cardEnabled === '1' ? 'Ativo' : 'Desativado'
+        }).`,
+        { pixKeyType, cardMode, cardEnabled: cardEnabled === '1' },
+        tx
+      );
+    });
+
+    const saved = mapAdminPaymentSettings(Object.fromEntries(pairs));
+    res.json({ ok: true, paymentSettings: saved });
+  } catch (error) {
+    console.error('Erro em PUT /api/admin/payment-settings:', error);
+    res.status(500).json({ error: 'Erro ao salvar configurações de pagamento.' });
+  }
+});
+
+adminRouter.post('/payment-settings/pix-preview', (req, res) => {
+  const pixKeyType = sanitizePixKeyType(req.body?.pixKeyType);
+  const pixKey = typeof req.body?.pixKey === 'string' ? req.body.pixKey.trim() : '';
+  const pixReceiverName =
+    typeof req.body?.pixReceiverName === 'string' && req.body.pixReceiverName.trim()
+      ? req.body.pixReceiverName.trim()
+      : 'RW VAPER';
+  const pixCity =
+    typeof req.body?.pixCity === 'string' && req.body.pixCity.trim() ? req.body.pixCity.trim() : 'RECIFE';
+  const amount = Number(req.body?.amount ?? 10);
+
+  if (!pixKey) {
+    res.status(400).json({ error: 'Informe sua chave Pix para gerar o QR Code de teste.' });
+    return;
+  }
+
+  const result = buildPixBrCode({
+    key: pixKey,
+    keyType: pixKeyType,
+    receiverName: pixReceiverName,
+    city: pixCity,
+    amount: Number.isFinite(amount) && amount > 0 ? amount : 10,
+    txid: 'RWVAPERTESTE',
+  });
+
+  if (!result.payload) {
+    res.status(400).json({ error: 'Chave Pix inválida para o tipo selecionado.' });
+    return;
+  }
+
+  res.json({ payload: result.payload, normalizedKey: result.normalizedKey });
+});
+
 /**
  * Histórico administrativo de alterações.
  */
@@ -986,5 +1165,217 @@ adminRouter.put('/settings', async (req: AuthenticatedRequest, res) => {
   } catch (error) {
     console.error('Erro ao atualizar configurações:', error);
     res.status(500).json({ error: 'Erro ao atualizar configurações.' });
+  }
+});
+
+/**
+ * Gestão administrativa de cupons de desconto.
+ */
+function mapAdminCoupon(row: CouponRow) {
+  return {
+    id: row.id,
+    code: row.code,
+    description: row.description || '',
+    discountType: row.discount_type === 'fixed' ? 'fixed' : 'percent',
+    discountValue: row.discount_value,
+    minOrderValue: row.min_order_value ?? 0,
+    maxUses: row.max_uses,
+    usedCount: row.used_count ?? 0,
+    expiresAt: row.expires_at || '',
+    isActive: Boolean(row.is_active),
+    createdAt: row.created_at,
+  };
+}
+
+function parseCouponPayload(body: Record<string, unknown>) {
+  const code = normalizeCouponCode(body?.code);
+  const description = typeof body?.description === 'string' ? body.description.trim().slice(0, 120) : '';
+  const discountType = body?.discountType === 'fixed' ? 'fixed' : 'percent';
+  const rawVal = Number(body?.discountValue);
+  const minRaw = body?.minOrderValue === '' || body?.minOrderValue == null ? 0 : Number(body.minOrderValue);
+  const maxUsesRaw =
+    body?.maxUses === '' || body?.maxUses === null || body?.maxUses === undefined ? null : Number(body.maxUses);
+  const rawExpires = typeof body?.expiresAt === 'string' ? body.expiresAt.trim() : '';
+  const isActive = body?.isActive === false ? 0 : 1;
+
+  if (!COUPON_CODE_REGEX.test(code)) {
+    return { error: 'O código deve ter entre 3 e 24 caracteres (apenas letras, números, _ ou -).' };
+  }
+  if (!Number.isFinite(rawVal) || rawVal <= 0) {
+    return { error: 'Informe um valor de desconto maior que zero.' };
+  }
+  if (discountType === 'percent' && rawVal > 100) {
+    return { error: 'O desconto em porcentagem deve ser no máximo 100%.' };
+  }
+  if (!Number.isFinite(minRaw) || minRaw < 0) {
+    return { error: 'O pedido mínimo não pode ser negativo.' };
+  }
+  let maxUses: number | null = null;
+  if (maxUsesRaw !== null) {
+    if (!Number.isInteger(maxUsesRaw) || maxUsesRaw < 1) {
+      return { error: 'O limite de usos deve ser um número inteiro positivo (ou vazio para ilimitado).' };
+    }
+    maxUses = maxUsesRaw;
+  }
+  if (rawExpires && !/^\d{4}-\d{2}-\d{2}$/.test(rawExpires)) {
+    return { error: 'Data de validade inválida (use o formato AAAA-MM-DD).' };
+  }
+
+  return {
+    data: {
+      code,
+      description,
+      discountType,
+      discountValue: roundMoney(rawVal),
+      minOrderValue: roundMoney(minRaw),
+      maxUses,
+      expiresAt: rawExpires || null,
+      isActive,
+    },
+  };
+}
+
+adminRouter.get('/coupons', async (_req, res) => {
+  try {
+    const rows = await db.all<CouponRow>(
+      `SELECT id, code, description, discount_type, discount_value, min_order_value,
+              max_uses, used_count, expires_at, is_active, created_at
+       FROM coupons ORDER BY id DESC`
+    );
+    res.json({ coupons: rows.map(mapAdminCoupon) });
+  } catch (error) {
+    console.error('Erro em GET /api/admin/coupons:', error);
+    res.status(500).json({ error: 'Erro ao carregar cupons de desconto.' });
+  }
+});
+
+adminRouter.post('/coupons', async (req: AuthenticatedRequest, res) => {
+  const parsed = parseCouponPayload((req.body ?? {}) as Record<string, unknown>);
+  if ('error' in parsed) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const { code, description, discountType, discountValue, minOrderValue, maxUses, expiresAt, isActive } = parsed.data;
+  try {
+    const result = await db.run(
+      `INSERT INTO coupons (code, description, discount_type, discount_value, min_order_value, max_uses, expires_at, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [code, description, discountType, discountValue, minOrderValue, maxUses, expiresAt, isActive]
+    );
+    const id = result.lastInsertRowid;
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'CREATE',
+      'coupon',
+      id,
+      `Cupom "${code}" criado (${discountType === 'percent' ? `${discountValue}%` : `R$ ${discountValue.toFixed(2)}`}).`
+    );
+    const row = await db.get<CouponRow>(`SELECT * FROM coupons WHERE id = ?`, [id]);
+    res.status(201).json({ coupon: row ? mapAdminCoupon(row) : null });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg.toLowerCase().includes('unique')) {
+      res.status(409).json({ error: `Já existe um cupom com o código "${code}".` });
+      return;
+    }
+    console.error('Erro em POST /api/admin/coupons:', error);
+    res.status(500).json({ error: 'Erro ao criar cupom de desconto.' });
+  }
+});
+
+adminRouter.put('/coupons/:id', async (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de cupom inválido.' });
+    return;
+  }
+  const parsed = parseCouponPayload((req.body ?? {}) as Record<string, unknown>);
+  if ('error' in parsed) {
+    res.status(400).json({ error: parsed.error });
+    return;
+  }
+  const { code, description, discountType, discountValue, minOrderValue, maxUses, expiresAt, isActive } = parsed.data;
+  try {
+    const existing = await db.get<{ id: number; code: string }>(`SELECT id, code FROM coupons WHERE id = ?`, [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Cupom não encontrado.' });
+      return;
+    }
+    await db.run(
+      `UPDATE coupons
+       SET code = ?, description = ?, discount_type = ?, discount_value = ?,
+           min_order_value = ?, max_uses = ?, expires_at = ?, is_active = ?
+       WHERE id = ?`,
+      [code, description, discountType, discountValue, minOrderValue, maxUses, expiresAt, isActive, id]
+    );
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'UPDATE',
+      'coupon',
+      id,
+      `Cupom "${code}" atualizado.`
+    );
+    const row = await db.get<CouponRow>(`SELECT * FROM coupons WHERE id = ?`, [id]);
+    res.json({ coupon: row ? mapAdminCoupon(row) : null });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg.toLowerCase().includes('unique')) {
+      res.status(409).json({ error: `Já existe um cupom com o código "${code}".` });
+      return;
+    }
+    console.error('Erro em PUT /api/admin/coupons/:id:', error);
+    res.status(500).json({ error: 'Erro ao atualizar cupom.' });
+  }
+});
+
+adminRouter.patch('/coupons/:id/toggle', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de cupom inválido.' });
+      return;
+    }
+    const existing = await db.get<{ id: number; code: string; is_active: number }>(
+      `SELECT id, code, is_active FROM coupons WHERE id = ?`,
+      [id]
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Cupom não encontrado.' });
+      return;
+    }
+    const nextActive = existing.is_active ? 0 : 1;
+    await db.run(`UPDATE coupons SET is_active = ? WHERE id = ?`, [nextActive, id]);
+    await recordAuditLog(
+      req.adminUser?.username || 'admin',
+      'TOGGLE_STATUS',
+      'coupon',
+      id,
+      `Cupom "${existing.code}" ${nextActive ? 'ativado' : 'desativado'}.`
+    );
+    res.json({ isActive: Boolean(nextActive) });
+  } catch (error) {
+    console.error('Erro em PATCH /api/admin/coupons/:id/toggle:', error);
+    res.status(500).json({ error: 'Erro ao alternar status do cupom.' });
+  }
+});
+
+adminRouter.delete('/coupons/:id', async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de cupom inválido.' });
+      return;
+    }
+    const existing = await db.get<{ id: number; code: string }>(`SELECT id, code FROM coupons WHERE id = ?`, [id]);
+    if (!existing) {
+      res.status(404).json({ error: 'Cupom não encontrado.' });
+      return;
+    }
+    await db.run(`DELETE FROM coupons WHERE id = ?`, [id]);
+    await recordAuditLog(req.adminUser?.username || 'admin', 'DELETE', 'coupon', id, `Cupom "${existing.code}" excluído.`);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Erro em DELETE /api/admin/coupons/:id:', error);
+    res.status(500).json({ error: 'Erro ao excluir cupom.' });
   }
 });

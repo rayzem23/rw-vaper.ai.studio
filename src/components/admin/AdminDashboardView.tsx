@@ -3,6 +3,7 @@ import {
   BarChart3,
   Check,
   ClipboardList,
+  CreditCard,
   Edit3,
   FolderTree,
   History,
@@ -11,20 +12,27 @@ import {
   Package,
   Plus,
   Power,
+  QrCode,
   Search,
+  Tag,
   Trash2,
+  Wallet,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../../services/api';
 import type {
+  AdminCoupon,
   AdminDashboardData,
   AdminOrder,
+  AdminPaymentSettings,
   AdminProduct,
   AuditLogEntry,
   Category,
 } from '../../types/store';
 import { formatCurrency, formatDateTime } from '../../utils/format';
 import { BrandWordmark } from '../BrandWordmark';
+import { AdminCouponsTab } from './AdminCouponsTab';
+import { AdminPaymentsTab } from './AdminPaymentsTab';
 import { AdminProductFormModal } from './AdminProductFormModal';
 
 interface AdminDashboardViewProps {
@@ -34,9 +42,20 @@ interface AdminDashboardViewProps {
   onDataChanged: () => void;
 }
 
-type AdminTab = 'overview' | 'products' | 'categories' | 'orders' | 'history';
+type AdminTab = 'overview' | 'products' | 'categories' | 'coupons' | 'orders' | 'payments' | 'history';
 
 const ORDER_STATUS_OPTIONS = ['Recebido', 'Em separação', 'Saiu para entrega', 'Concluído', 'Cancelado'];
+
+const DEFAULT_ADMIN_PAYMENT_SETTINGS: AdminPaymentSettings = {
+  pixKeyType: 'evp',
+  pixKey: '',
+  pixReceiverName: 'RW VAPER',
+  pixCity: 'RECIFE',
+  cardEnabled: true,
+  cardMode: 'delivery',
+  cardPaymentLink: '',
+  cardMaxInstallments: 6,
+};
 
 export function AdminDashboardView({
   token,
@@ -44,7 +63,7 @@ export function AdminDashboardView({
   onLogout,
   onDataChanged,
 }: AdminDashboardViewProps) {
-  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [activeTab, setActiveTab] = useState<AdminTab>('products');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -68,6 +87,8 @@ export function AdminDashboardView({
     }>
   >([]);
   const [orders, setOrders] = useState<AdminOrder[]>([]);
+  const [coupons, setCoupons] = useState<AdminCoupon[]>([]);
+  const [paymentSettings, setPaymentSettings] = useState<AdminPaymentSettings>(DEFAULT_ADMIN_PAYMENT_SETTINGS);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
   // Filtros de produtos
@@ -91,27 +112,56 @@ export function AdminDashboardView({
   const loadAllAdminData = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const [dashRes, prodRes, catRes, regRes, ordRes, logRes] = await Promise.all([
-        api.getAdminDashboard(token),
-        api.getAdminProducts(token),
-        api.getAdminCategories(token),
-        api.getAdminRegions(token),
-        api.getAdminOrders(token),
-        api.getAuditLogs(token),
-      ]);
-      setDashboard(dashRes);
-      setProducts(prodRes.products);
-      setRegionsMeta(prodRes.regions);
-      setCategories(catRes.categories);
-      setAdminRegions(regRes.regions);
-      setOrders(ordRes.orders);
-      setAuditLogs(logRes.logs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao carregar dados do painel.');
-    } finally {
-      setLoading(false);
+    const results = await Promise.allSettled([
+      api.getAdminDashboard(token),
+      api.getAdminProducts(token),
+      api.getAdminCategories(token),
+      api.getAdminRegions(token),
+      api.getAdminOrders(token),
+      api.getAuditLogs(token),
+      api.getPaymentSettings(token),
+      api.getAdminCoupons(token),
+    ]);
+
+    const [dashRes, prodRes, catRes, regRes, ordRes, logRes, payRes, coupRes] = results;
+    const failedLabels: string[] = [];
+
+    if (dashRes.status === 'fulfilled') setDashboard(dashRes.value);
+    else failedLabels.push('indicadores');
+
+    if (prodRes.status === 'fulfilled') {
+      setProducts(prodRes.value.products);
+      setRegionsMeta(prodRes.value.regions);
+    } else {
+      failedLabels.push('produtos');
     }
+
+    if (catRes.status === 'fulfilled') setCategories(catRes.value.categories);
+    else failedLabels.push('categorias');
+
+    if (regRes.status === 'fulfilled') setAdminRegions(regRes.value.regions);
+    else failedLabels.push('regiões');
+
+    if (ordRes.status === 'fulfilled') setOrders(ordRes.value.orders);
+    else failedLabels.push('pedidos');
+
+    if (logRes.status === 'fulfilled') setAuditLogs(logRes.value.logs);
+    else failedLabels.push('histórico');
+
+    if (payRes.status === 'fulfilled') setPaymentSettings(payRes.value.paymentSettings);
+    else failedLabels.push('pagamentos');
+
+    if (coupRes.status === 'fulfilled') setCoupons(coupRes.value.coupons);
+    else failedLabels.push('cupons');
+
+    if (failedLabels.length > 0) {
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      const detail =
+        firstRejected?.reason instanceof Error ? firstRejected.reason.message : 'Verifique a conexão com o servidor.';
+      setError(`Não foi possível carregar: ${failedLabels.join(', ')}. ${detail}`);
+    }
+
+    setLoading(false);
   }, [token]);
 
   useEffect(() => {
@@ -219,7 +269,9 @@ export function AdminDashboardView({
     { id: 'overview', label: 'Indicadores & Alertas', icon: BarChart3 },
     { id: 'products', label: 'Produtos & Estoque', icon: Package },
     { id: 'categories', label: 'Categorias & Regiões', icon: FolderTree },
+    { id: 'coupons', label: 'Cupons de Desconto', icon: Tag },
     { id: 'orders', label: 'Pedidos', icon: ClipboardList },
+    { id: 'payments', label: 'Pagamentos', icon: Wallet },
     { id: 'history', label: 'Histórico', icon: History },
   ];
 
@@ -285,7 +337,7 @@ export function AdminDashboardView({
           </div>
         )}
 
-        {loading && !dashboard ? (
+        {loading && products.length === 0 && !dashboard ? (
           <div className="py-20 text-center text-sm text-[#A1A1AA]">Carregando painel administrativo...</div>
         ) : (
           <>
@@ -299,17 +351,27 @@ export function AdminDashboardView({
                       Visão geral de catálogo, inventário regional e alertas de reposição.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingProduct(null);
-                      setProductModalOpen(true);
-                    }}
-                    className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#DC2626] px-4 text-xs font-semibold text-white hover:bg-[#EF4444]"
-                  >
-                    <Plus className="h-4 w-4" />
-                    <span>Novo produto</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('products')}
+                      className="inline-flex h-10 items-center gap-2 rounded-lg border border-white/15 bg-[#18181D] px-4 text-xs font-semibold text-white hover:border-[#DC2626]"
+                    >
+                      <Edit3 className="h-4 w-4" />
+                      <span>Editar produtos</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingProduct(null);
+                        setProductModalOpen(true);
+                      }}
+                      className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#DC2626] px-4 text-xs font-semibold text-white hover:bg-[#EF4444]"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span>Novo produto</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* KPIs */}
@@ -461,7 +523,84 @@ export function AdminDashboardView({
                   </div>
                 </div>
 
-                <div className="overflow-x-auto rounded-xl border border-white/10 bg-[#121216]">
+                {/* Cards compactos no mobile para editar sem rolagem lateral */}
+                <div className="space-y-3 md:hidden">
+                  {filteredProducts.map((product) => {
+                    const totalQty = product.variants.reduce(
+                      (acc, v) =>
+                        acc +
+                        regionsMeta.reduce((sum, r) => sum + (v.stockByRegion[r.id]?.quantity ?? 0), 0),
+                      0
+                    );
+                    return (
+                      <div key={product.id} className="rounded-xl border border-white/10 bg-[#121216] p-4">
+                        <div className="flex items-start gap-3">
+                          <img
+                            src={product.imageUrl}
+                            alt={product.name}
+                            referrerPolicy="no-referrer"
+                            className="h-16 w-12 shrink-0 rounded border border-white/10 bg-black object-contain"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-sm font-semibold text-white">{product.name}</p>
+                            <p className="text-xs text-[#A1A1AA]">{product.categoryName}</p>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs">
+                              <span className="font-mono font-bold text-white">{formatCurrency(product.price)}</span>
+                              <span className={totalQty <= product.lowStockThreshold ? 'text-amber-400' : 'text-[#A1A1AA]'}>
+                                {totalQty} un.
+                              </span>
+                              <span className={product.isActive ? 'text-emerald-400' : 'text-zinc-500'}>
+                                {product.isActive ? 'Ativo' : 'Desativado'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="mt-3 flex items-center gap-2 border-t border-white/10 pt-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingProduct(product);
+                              setProductModalOpen(true);
+                            }}
+                            className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#DC2626] px-3 text-xs font-semibold text-white hover:bg-[#EF4444]"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            <span>Editar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleProduct(product)}
+                            title={product.isActive ? 'Desativar produto' : 'Ativar produto'}
+                            className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#18181D] text-[#FAFAFA]"
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                          </button>
+                          {deletingId === product.id ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteProduct(product.id)}
+                              className="h-9 rounded-lg bg-[#DC2626] px-3 text-xs font-semibold text-white"
+                            >
+                              Confirmar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setDeletingId(product.id)}
+                              title="Excluir produto"
+                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-[#18181D] text-[#A1A1AA]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Tabela completa no desktop */}
+                <div className="hidden overflow-x-auto rounded-xl border border-white/10 bg-[#121216] md:block">
                   <table className="w-full min-w-[780px] text-left text-sm">
                     <thead className="border-b border-white/10 bg-[#0D0D11] text-xs uppercase tracking-wider text-[#A1A1AA]">
                       <tr>
@@ -535,9 +674,10 @@ export function AdminDashboardView({
                                     setProductModalOpen(true);
                                   }}
                                   title="Editar produto"
-                                  className="flex h-8 w-8 items-center justify-center rounded-md border border-white/10 bg-[#18181D] text-[#FAFAFA] hover:border-white/25"
+                                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#DC2626]/40 bg-[#DC2626]/15 px-2.5 text-xs font-semibold text-white hover:bg-[#DC2626]"
                                 >
                                   <Edit3 className="h-3.5 w-3.5" />
+                                  <span>Editar</span>
                                 </button>
                                 <button
                                   type="button"
@@ -765,9 +905,16 @@ export function AdminDashboardView({
                           </div>
 
                           <div className="flex items-center gap-3">
-                            <span className="font-mono text-base font-bold tabular-nums text-white">
-                              {formatCurrency(order.total)}
-                            </span>
+                            <div className="text-right">
+                              <span className="font-mono text-base font-bold tabular-nums text-white">
+                                {formatCurrency(order.total)}
+                              </span>
+                              {order.coupon_code && (order.discount_amount ?? 0) > 0 ? (
+                                <p className="font-mono text-[11px] text-emerald-400">
+                                  {order.coupon_code} (-{formatCurrency(order.discount_amount ?? 0)})
+                                </p>
+                              ) : null}
+                            </div>
                             <select
                               value={order.status}
                               onChange={(e) => void handleUpdateOrderStatus(order.id, e.target.value)}
@@ -791,6 +938,31 @@ export function AdminDashboardView({
                             </p>
                             <p className="font-mono text-[#A1A1AA]">CEP: {order.cep}</p>
                             <p className="text-[#A1A1AA]">Ref.: {order.reference}</p>
+                            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                              <span className="inline-flex items-center gap-1 font-semibold text-white">
+                                {(order.payment_method || 'pix') === 'pix' ? (
+                                  <QrCode className="h-3.5 w-3.5 text-emerald-400" />
+                                ) : (
+                                  <CreditCard className="h-3.5 w-3.5 text-sky-400" />
+                                )}
+                                {(order.payment_method || 'pix') === 'pix'
+                                  ? 'Pix'
+                                  : `Cartão ${order.card_type || 'Crédito'}${
+                                      order.card_type === 'Crédito' ? ` ${order.card_installments || 1}x` : ''
+                                    }`}
+                              </span>
+                              <span
+                                className={
+                                  order.payment_status === 'Pago'
+                                    ? 'text-emerald-400'
+                                    : order.payment_status === 'Estornado'
+                                      ? 'text-[#EF4444]'
+                                      : 'text-amber-400'
+                                }
+                              >
+                                · {order.payment_status || 'Aguardando pagamento'}
+                              </span>
+                            </div>
                           </div>
                           <div>
                             <p className="font-semibold uppercase tracking-wider text-[#A1A1AA]">Itens</p>
@@ -813,7 +985,34 @@ export function AdminDashboardView({
               </div>
             )}
 
-            {/* ABA 5: HISTÓRICO DE ALTERAÇÕES */}
+            {/* ABA: CUPONS DE DESCONTO */}
+            {activeTab === 'coupons' && (
+              <AdminCouponsTab
+                token={token}
+                coupons={coupons}
+                onReload={loadAllAdminData}
+                onError={(msg) => setError(msg)}
+                onSuccess={showToast}
+              />
+            )}
+
+            {/* ABA 5: PAGAMENTOS */}
+            {activeTab === 'payments' && (
+              <AdminPaymentsTab
+                token={token}
+                orders={orders}
+                initialSettings={paymentSettings}
+                onSavedSettings={(saved) => {
+                  setPaymentSettings(saved);
+                  onDataChanged();
+                }}
+                onUpdatedPaymentStatus={loadAllAdminData}
+                onError={(msg) => setError(msg)}
+                onSuccess={showToast}
+              />
+            )}
+
+            {/* ABA 6: HISTÓRICO DE ALTERAÇÕES */}
             {activeTab === 'history' && (
               <div className="space-y-5">
                 <div>

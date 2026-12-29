@@ -1,8 +1,39 @@
 import crypto from 'crypto';
 import { Router } from 'express';
 import { db } from '../db.ts';
+import { normalizeCouponCode, roundMoney, validateAndComputeCoupon } from '../utils/coupons.ts';
+import { buildPixBrCode, sanitizePixKeyType, validateHttpsPaymentUrl } from '../utils/pix.ts';
 
 export const publicRouter = Router();
+
+const ALLOWED_CARD_TYPES = new Set(['Crédito', 'Débito']);
+const ALLOWED_CARD_BRANDS = new Set(['', 'Mastercard', 'Visa', 'Elo', 'Hipercard', 'Amex', 'Outra']);
+const ALLOWED_CARD_CHANNELS = new Set(['Maquininha na entrega', 'Link de pagamento']);
+const ALLOWED_CARD_MODES = new Set(['delivery', 'link', 'both']);
+
+function parsePaymentConfigFromSettings(settings: Record<string, string>) {
+  const pixKeyType = sanitizePixKeyType(settings.pix_key_type);
+  const pixKey = (settings.pix_key ?? '').trim();
+  const pixReceiverName = (settings.pix_receiver_name ?? 'RW VAPER').trim() || 'RW VAPER';
+  const pixCity = (settings.pix_city ?? 'RECIFE').trim() || 'RECIFE';
+  const cardEnabled = settings.card_enabled !== '0';
+  const rawMode = (settings.card_mode ?? 'delivery').trim();
+  const cardMode = (ALLOWED_CARD_MODES.has(rawMode) ? rawMode : 'delivery') as 'delivery' | 'link' | 'both';
+  const cardPaymentLink = validateHttpsPaymentUrl(settings.card_payment_link ?? '');
+  const parsedInst = Number.parseInt(settings.card_max_installments ?? '6', 10);
+  const cardMaxInstallments = Number.isFinite(parsedInst) ? Math.max(1, Math.min(12, parsedInst)) : 6;
+
+  return {
+    pixKeyType,
+    pixKey,
+    pixReceiverName,
+    pixCity,
+    cardEnabled,
+    cardMode,
+    cardPaymentLink,
+    cardMaxInstallments,
+  };
+}
 
 interface RegionRow {
   id: number;
@@ -48,7 +79,6 @@ interface VariantStockRow {
 publicRouter.get('/bootstrap', async (_req, res) => {
   try {
     const settingsRows = await db.all<{ key: string; value: string }>(`SELECT key, value FROM store_settings`);
-    const settings = Object.fromEntries(settingsRows.map((row) => [row.key, row.value]));
 
     const regions = await db.all<RegionRow>(
       `SELECT id, slug, name, state, is_active, delivery_fee, delivery_time, whatsapp, pickup_info, notice
@@ -66,8 +96,30 @@ publicRouter.get('/bootstrap', async (_req, res) => {
        FROM categories WHERE is_active = 1 ORDER BY display_order ASC, name ASC`
     );
 
+    const rawSettings = Object.fromEntries(settingsRows.map((row) => [row.key, row.value]));
+    const payCfg = parsePaymentConfigFromSettings(rawSettings);
+
+    const settings = {
+      brand_name: rawSettings.brand_name ?? 'RW VAPER',
+      logo_url: rawSettings.logo_url ?? '/assets/aistudio/Logo_RW_Vaper_em_Vermelho_Met_lico_b43d7a54.png',
+      instagram_handle: rawSettings.instagram_handle ?? '@RW.VAPERS',
+      support_whatsapp: rawSettings.support_whatsapp ?? '5581996865231',
+      legal_notice: rawSettings.legal_notice ?? '',
+    };
+
+    const paymentConfig = {
+      pixConfigured: Boolean(payCfg.pixKey),
+      pixReceiverName: payCfg.pixReceiverName,
+      pixCity: payCfg.pixCity,
+      cardEnabled: payCfg.cardEnabled,
+      cardMode: payCfg.cardPaymentLink ? payCfg.cardMode : 'delivery',
+      cardPaymentLink: payCfg.cardPaymentLink,
+      cardMaxInstallments: payCfg.cardMaxInstallments,
+    };
+
     res.json({
       settings,
+      paymentConfig,
       regions: regions.map((r) => ({
         id: r.id,
         slug: r.slug,
@@ -244,9 +296,69 @@ publicRouter.get('/cep/:cep', async (req, res) => {
   }
 });
 
+/**
+ * Valida um cupom de desconto no servidor usando os preços reais dos itens no banco.
+ */
+publicRouter.post('/coupons/validate', async (req, res) => {
+  try {
+    const code = normalizeCouponCode(req.body?.code);
+    if (!code) {
+      res.status(400).json({ error: 'Informe um código de cupom.' });
+      return;
+    }
+
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+    let subtotal = 0;
+
+    if (rawItems.length > 0) {
+      for (const rawItem of rawItems) {
+        const productId = Number(rawItem?.productId);
+        const quantity = Number(rawItem?.quantity);
+        if (!Number.isInteger(productId) || productId <= 0 || !Number.isInteger(quantity) || quantity <= 0 || quantity > 50) {
+          res.status(400).json({ error: 'Itens do carrinho inválidos para validar o cupom.' });
+          return;
+        }
+        const productRow = await db.get<{ price: number; is_active: number }>(
+          `SELECT price, is_active FROM products WHERE id = ?`,
+          [productId]
+        );
+        if (!productRow || !productRow.is_active) {
+          res.status(400).json({ error: 'Um ou mais produtos do carrinho não estão disponíveis.' });
+          return;
+        }
+        subtotal = roundMoney(subtotal + productRow.price * quantity);
+      }
+    } else {
+      const parsedSubtotal = Number(req.body?.subtotal ?? 0);
+      subtotal = Number.isFinite(parsedSubtotal) && parsedSubtotal >= 0 ? roundMoney(parsedSubtotal) : 0;
+    }
+
+    if (subtotal <= 0) {
+      res.status(400).json({ error: 'Adicione produtos ao carrinho para aplicar um cupom.' });
+      return;
+    }
+
+    const result = await validateAndComputeCoupon(db, code, subtotal);
+    if (!result.ok || !result.coupon) {
+      res.status(400).json({ error: result.error || 'Cupom inválido ou indisponível.' });
+      return;
+    }
+
+    res.json({
+      coupon: result.coupon,
+      subtotal,
+      total: result.total ?? subtotal,
+    });
+  } catch (error) {
+    console.error('Erro em POST /api/coupons/validate:', error);
+    res.status(500).json({ error: 'Erro ao validar cupom de desconto.' });
+  }
+});
+
 interface CreateOrderBody {
   regionSlug?: unknown;
   ageConfirmed?: unknown;
+  couponCode?: unknown;
   customer?: {
     fullName?: unknown;
     phone?: unknown;
@@ -259,6 +371,13 @@ interface CreateOrderBody {
     reference?: unknown;
   };
   notes?: unknown;
+  payment?: {
+    method?: unknown;
+    cardType?: unknown;
+    installments?: unknown;
+    cardBrand?: unknown;
+    cardChannel?: unknown;
+  };
   items?: Array<{
     productId?: unknown;
     variantId?: unknown;
@@ -335,6 +454,57 @@ publicRouter.post('/orders', async (req, res) => {
     if (!region || !region.is_active) {
       res.status(400).json({ error: 'O atendimento nesta região está indisponível no momento.' });
       return;
+    }
+
+    // Validação estrita do método de pagamento (nunca aceita nem armazena número de cartão ou CVV)
+    const settingsRows = await db.all<{ key: string; value: string }>(`SELECT key, value FROM store_settings`);
+    const payCfg = parsePaymentConfigFromSettings(Object.fromEntries(settingsRows.map((row) => [row.key, row.value])));
+
+    const rawPaymentMethod = typeof body.payment?.method === 'string' ? body.payment.method.trim().toLowerCase() : 'pix';
+    if (rawPaymentMethod !== 'pix' && rawPaymentMethod !== 'card') {
+      res.status(400).json({ error: 'Selecione uma forma de pagamento válida (Pix ou Cartão).' });
+      return;
+    }
+
+    let cardType = '';
+    let cardInstallments = 1;
+    let cardBrand = '';
+    let cardChannel = '';
+
+    if (rawPaymentMethod === 'card') {
+      if (!payCfg.cardEnabled) {
+        res.status(400).json({ error: 'Pagamento por cartão está temporariamente desativado.' });
+        return;
+      }
+
+      const rawType = typeof body.payment?.cardType === 'string' ? body.payment.cardType.trim() : '';
+      if (!ALLOWED_CARD_TYPES.has(rawType)) {
+        res.status(400).json({ error: 'Escolha se o cartão é Crédito ou Débito.' });
+        return;
+      }
+      cardType = rawType;
+
+      if (cardType === 'Crédito') {
+        const reqInst = Number(body.payment?.installments ?? 1);
+        cardInstallments = Number.isInteger(reqInst)
+          ? Math.max(1, Math.min(payCfg.cardMaxInstallments, reqInst))
+          : 1;
+      } else {
+        cardInstallments = 1;
+      }
+
+      const rawBrand = typeof body.payment?.cardBrand === 'string' ? body.payment.cardBrand.trim() : '';
+      cardBrand = ALLOWED_CARD_BRANDS.has(rawBrand) ? rawBrand : '';
+
+      const effectiveMode = payCfg.cardPaymentLink ? payCfg.cardMode : 'delivery';
+      const rawChannel = typeof body.payment?.cardChannel === 'string' ? body.payment.cardChannel.trim() : '';
+      if (effectiveMode === 'delivery') {
+        cardChannel = 'Maquininha na entrega';
+      } else if (effectiveMode === 'link') {
+        cardChannel = 'Link de pagamento';
+      } else {
+        cardChannel = ALLOWED_CARD_CHANNELS.has(rawChannel) ? rawChannel : 'Maquininha na entrega';
+      }
     }
 
     const aggregatedMap = new Map<string, { productId: number; variantId: number; quantity: number }>();
@@ -419,9 +589,32 @@ publicRouter.post('/orders', async (req, res) => {
         });
       }
 
-      const subtotal = Number(verifiedItems.reduce((acc, item) => acc + item.lineTotal, 0).toFixed(2));
+      const subtotal = roundMoney(verifiedItems.reduce((acc, item) => acc + item.lineTotal, 0));
       const deliveryFee = 0;
-      const total = subtotal;
+
+      // Validação e aplicação atômica de cupom de desconto no servidor
+      let appliedCouponCode = '';
+      let discountAmount = 0;
+      const requestedCoupon = normalizeCouponCode(body.couponCode);
+      if (requestedCoupon) {
+        const couponRes = await validateAndComputeCoupon(tx, requestedCoupon, subtotal);
+        if (!couponRes.ok || !couponRes.coupon) {
+          throw new Error(`INVALID_COUPON:${couponRes.error || 'Cupom inválido.'}`);
+        }
+        const incRes = await tx.run(
+          `UPDATE coupons
+           SET used_count = used_count + 1
+           WHERE id = ? AND is_active = 1 AND (max_uses IS NULL OR used_count < max_uses)`,
+          [couponRes.coupon.id]
+        );
+        if (incRes.changes !== 1) {
+          throw new Error('INVALID_COUPON:O cupom atingiu o limite de usos ou foi desativado.');
+        }
+        appliedCouponCode = couponRes.coupon.code;
+        discountAmount = couponRes.coupon.discountAmount;
+      }
+
+      const total = Math.max(0, roundMoney(subtotal - discountAmount));
 
       const formattedCep = `${cepDigits.slice(0, 5)}-${cepDigits.slice(5)}`;
       const customerRes = await tx.run(
@@ -432,12 +625,26 @@ publicRouter.post('/orders', async (req, res) => {
       const customerId = customerRes.lastInsertRowid;
 
       const orderCode = `RW-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const pixResult =
+        rawPaymentMethod === 'pix' && payCfg.pixKey && total > 0
+          ? buildPixBrCode({
+              key: payCfg.pixKey,
+              keyType: payCfg.pixKeyType,
+              receiverName: payCfg.pixReceiverName,
+              city: payCfg.pixCity,
+              amount: total,
+              txid: orderCode,
+            })
+          : { payload: '', normalizedKey: '', txid: '' };
+
       const orderRes = await tx.run(
         `INSERT INTO orders (
            order_code, customer_id, region_id, region_name, customer_name, customer_phone,
            cep, street, number, complement, neighborhood, city, reference,
-           subtotal, delivery_fee, total, status, notes, age_confirmed
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Recebido', ?, 1)`,
+           subtotal, discount_amount, coupon_code, delivery_fee, total, status, notes, age_confirmed,
+           payment_method, payment_status, card_type, card_installments, card_brand, card_channel,
+           pix_payload, pix_txid
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Recebido', ?, 1, ?, 'Aguardando pagamento', ?, ?, ?, ?, ?, ?)`,
         [
           orderCode,
           customerId,
@@ -453,9 +660,18 @@ publicRouter.post('/orders', async (req, res) => {
           city,
           reference,
           subtotal,
+          discountAmount,
+          appliedCouponCode,
           deliveryFee,
           total,
           notes,
+          rawPaymentMethod,
+          cardType,
+          cardInstallments,
+          cardBrand,
+          cardChannel,
+          pixResult.payload,
+          pixResult.txid,
         ]
       );
       const orderId = orderRes.lastInsertRowid;
@@ -494,9 +710,25 @@ publicRouter.post('/orders', async (req, res) => {
         },
         items: verifiedItems,
         subtotal,
+        discountAmount,
+        couponCode: appliedCouponCode,
         deliveryFee,
         total,
         status: 'Recebido',
+        payment: {
+          method: rawPaymentMethod,
+          status: 'Aguardando pagamento' as const,
+          pixPayload: pixResult.payload,
+          pixKey: pixResult.normalizedKey,
+          pixReceiverName: payCfg.pixReceiverName,
+          pixCity: payCfg.pixCity,
+          pixTxid: pixResult.txid,
+          cardType,
+          cardInstallments,
+          cardBrand,
+          cardChannel,
+          cardPaymentLink: cardChannel === 'Link de pagamento' ? payCfg.cardPaymentLink : '',
+        },
         createdAt: new Date().toISOString(),
       };
     });
@@ -506,6 +738,10 @@ publicRouter.post('/orders', async (req, res) => {
     const message = error instanceof Error ? error.message : '';
     if (message === 'PRODUCT_UNAVAILABLE') {
       res.status(409).json({ error: 'Um ou mais produtos do carrinho não estão mais disponíveis.' });
+      return;
+    }
+    if (message.startsWith('INVALID_COUPON:')) {
+      res.status(400).json({ error: message.slice('INVALID_COUPON:'.length) });
       return;
     }
     if (message.startsWith('INSUFFICIENT_STOCK:')) {

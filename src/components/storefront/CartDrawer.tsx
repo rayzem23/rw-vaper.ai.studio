@@ -1,11 +1,15 @@
 import { ArrowRight, Minus, Plus, ShoppingBag, Trash2, X } from 'lucide-react';
-import type { CartItem, Region } from '../../types/store';
+import type { AppliedCoupon, CartItem, Region } from '../../types/store';
 import { formatCurrency } from '../../utils/format';
+import { CouponField } from './CouponField';
 
 interface CartDrawerProps {
   isOpen: boolean;
   items: CartItem[];
   selectedRegion: Region | null;
+  appliedCoupon: AppliedCoupon | null;
+  onApplyCoupon: (coupon: AppliedCoupon) => void;
+  onRemoveCoupon: () => void;
   onClose: () => void;
   onUpdateQuantity: (productId: number, variantId: number, quantity: number) => void;
   onRemoveItem: (productId: number, variantId: number) => void;
@@ -16,6 +20,9 @@ export function CartDrawer({
   isOpen,
   items,
   selectedRegion,
+  appliedCoupon,
+  onApplyCoupon,
+  onRemoveCoupon,
   onClose,
   onUpdateQuantity,
   onRemoveItem,
@@ -24,7 +31,8 @@ export function CartDrawer({
   if (!isOpen) return null;
 
   const subtotal = items.reduce((acc, item) => acc + item.price * item.quantity, 0);
-  const total = subtotal;
+  const discountAmount = appliedCoupon ? Math.min(subtotal, appliedCoupon.discountAmount) : 0;
+  const total = Math.max(0, subtotal - discountAmount);
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/75 backdrop-blur-sm" onClick={onClose}>
@@ -137,12 +145,26 @@ export function CartDrawer({
         </div>
 
         {items.length > 0 && (
-          <div className="border-t border-white/10 bg-[#0E0E12] px-6 py-5">
+          <div className="space-y-4 border-t border-white/10 bg-[#0E0E12] px-6 py-5">
+            <CouponField
+              items={items}
+              appliedCoupon={appliedCoupon}
+              onApplyCoupon={onApplyCoupon}
+              onRemoveCoupon={onRemoveCoupon}
+              compact
+            />
+
             <div className="space-y-2 text-sm">
               <div className="flex items-center justify-between text-[#A1A1AA]">
                 <span>Subtotal</span>
                 <span className="font-mono tabular-nums text-[#FAFAFA]">{formatCurrency(subtotal)}</span>
               </div>
+              {discountAmount > 0 && appliedCoupon && (
+                <div className="flex items-center justify-between text-emerald-400">
+                  <span>Desconto ({appliedCoupon.code})</span>
+                  <span className="font-mono tabular-nums">-{formatCurrency(discountAmount)}</span>
+                </div>
+              )}
               <div className="flex items-center justify-between border-t border-white/10 pt-2.5 text-base font-semibold text-white">
                 <span>Total</span>
                 <span className="font-mono tabular-nums text-white">{formatCurrency(total)}</span>
@@ -152,7 +174,7 @@ export function CartDrawer({
             <button
               type="button"
               onClick={onProceedToCheckout}
-              className="mt-4 flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-[#DC2626] text-sm font-semibold text-white transition-colors hover:bg-[#EF4444]"
+              className="flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-[#DC2626] text-sm font-semibold text-white transition-colors hover:bg-[#EF4444]"
             >
               <span>Conferir e finalizar pedido</span>
               <ArrowRight className="h-4 w-4" />
