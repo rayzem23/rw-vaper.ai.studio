@@ -193,6 +193,8 @@ export default function App() {
       ];
     });
 
+    setDetailState(null);
+    setCartOpen(true);
     showToast(`${product.name} (${variant.name}) adicionado ao carrinho.`);
   };
 
