@@ -1,16 +1,10 @@
 import {
   AlertCircle,
-  Check,
   CheckCircle2,
-  Copy,
-  CreditCard,
-  ExternalLink,
   Loader2,
   MapPin,
   MessageCircle,
-  QrCode,
   Search,
-  ShieldCheck,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -20,19 +14,15 @@ import type {
   CartItem,
   CustomerFormValues,
   OrderReceipt,
-  PaymentConfig,
-  PaymentMethod,
   Region,
 } from '../../types/store';
 import { buildWhatsAppUrl, formatCepMask, formatCurrency, formatPhoneMask } from '../../utils/format';
 import { CouponField } from './CouponField';
-import { PixQrCanvas } from './PixQrCanvas';
 
 interface CheckoutModalProps {
   isOpen: boolean;
   items: CartItem[];
   selectedRegion: Region | null;
-  paymentConfig: PaymentConfig;
   appliedCoupon: AppliedCoupon | null;
   onApplyCoupon: (coupon: AppliedCoupon) => void;
   onRemoveCoupon: () => void;
@@ -40,33 +30,10 @@ interface CheckoutModalProps {
   onOrderSuccess: (receipt: OrderReceipt) => void;
 }
 
-const CARD_BRANDS = ['', 'Mastercard', 'Visa', 'Elo', 'Hipercard', 'Amex', 'Outra'];
-
-function formatPaymentSummaryLines(receipt: OrderReceipt): string[] {
-  const { payment } = receipt;
-  if (payment.method === 'pix') {
-    return [
-      `Pagamento: *Pix* (${payment.status})`,
-      payment.pixPayload ? `TxID Pix: ${payment.pixTxid}` : 'Pix: Solicitar chave/QR pelo atendimento',
-    ];
-  }
-
-  const instLabel =
-    payment.cardType === 'Crédito'
-      ? `${payment.cardInstallments}x de ${formatCurrency(receipt.total / Math.max(1, payment.cardInstallments))}`
-      : 'à vista';
-  const brandLabel = payment.cardBrand ? ` · ${payment.cardBrand}` : '';
-  return [
-    `Pagamento: *Cartão de ${payment.cardType || 'Crédito'}* (${instLabel}${brandLabel})`,
-    `Cobrança: ${payment.cardChannel || 'Maquininha na entrega'} (${payment.status})`,
-  ];
-}
-
 export function CheckoutModal({
   isOpen,
   items,
   selectedRegion,
-  paymentConfig,
   appliedCoupon,
   onApplyCoupon,
   onRemoveCoupon,
@@ -87,20 +54,10 @@ export function CheckoutModal({
   const [notes, setNotes] = useState('');
   const [ageConfirmed, setAgeConfirmed] = useState(false);
 
-  // Forma de pagamento
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
-  const [cardType, setCardType] = useState<'Crédito' | 'Débito'>('Crédito');
-  const [installments, setInstallments] = useState<number>(1);
-  const [cardBrand, setCardBrand] = useState<string>('');
-  const [cardChannel, setCardChannel] = useState<'Maquininha na entrega' | 'Link de pagamento'>(
-    paymentConfig.cardMode === 'link' ? 'Link de pagamento' : 'Maquininha na entrega'
-  );
-
   const [cepLoading, setCepLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<OrderReceipt | null>(null);
-  const [copiedPix, setCopiedPix] = useState(false);
 
   useEffect(() => {
     if (isOpen && selectedRegion && !receipt) {
@@ -110,20 +67,6 @@ export function CheckoutModal({
       }));
     }
   }, [isOpen, selectedRegion, receipt]);
-
-  useEffect(() => {
-    if (!paymentConfig.cardEnabled && paymentMethod === 'card') {
-      setPaymentMethod('pix');
-    }
-    if (paymentConfig.cardMode === 'delivery') {
-      setCardChannel('Maquininha na entrega');
-    } else if (paymentConfig.cardMode === 'link' && paymentConfig.cardPaymentLink) {
-      setCardChannel('Link de pagamento');
-    }
-    if (installments > paymentConfig.cardMaxInstallments) {
-      setInstallments(1);
-    }
-  }, [paymentConfig, paymentMethod, installments]);
 
   if (!isOpen) return null;
 
@@ -147,17 +90,6 @@ export function CheckoutModal({
       // Usuário pode preencher manualmente caso o serviço externo não responda
     } finally {
       setCepLoading(false);
-    }
-  };
-
-  const handleCopyPix = async (text: string) => {
-    if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedPix(true);
-      setTimeout(() => setCopiedPix(false), 2600);
-    } catch {
-      // Fallback silencioso
     }
   };
 
@@ -186,16 +118,7 @@ export function CheckoutModal({
         couponCode: appliedCoupon?.code || undefined,
         customer: form,
         notes,
-        payment:
-          paymentMethod === 'pix'
-            ? { method: 'pix' }
-            : {
-                method: 'card',
-                cardType,
-                installments: cardType === 'Crédito' ? installments : 1,
-                cardBrand,
-                cardChannel,
-              },
+        payment: { method: 'pix' },
         items: items.map((i) => ({
           productId: i.productId,
           variantId: i.variantId,
@@ -216,7 +139,6 @@ export function CheckoutModal({
       setReceipt(null);
       setNotes('');
       setAgeConfirmed(false);
-      setCopiedPix(false);
     }
     setError(null);
     onClose();
@@ -235,8 +157,6 @@ export function CheckoutModal({
           } - ${receipt.customer.neighborhood}, ${receipt.customer.city} · CEP ${receipt.customer.cep}`,
           `Referência: ${receipt.customer.reference}`,
           '',
-          ...formatPaymentSummaryLines(receipt),
-          '',
           '*Itens:*',
           ...receipt.items.map(
             (it) => `• ${it.quantity}x ${it.productName} (${it.variantName}) - ${formatCurrency(it.lineTotal)}`
@@ -252,8 +172,6 @@ export function CheckoutModal({
         ].join('\n')
       )
     : '#';
-
-  const installmentOptions = Array.from({ length: Math.max(1, paymentConfig.cardMaxInstallments) }, (_, idx) => idx + 1);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm">
@@ -294,124 +212,11 @@ export function CheckoutModal({
                   </h3>
                   <p className="mt-1 text-sm text-[#A1A1AA]">
                     Seu pedido foi registrado no estoque de <strong className="text-white">{receipt.regionName}</strong>{' '}
-                    com prazo estimado de <strong className="text-white">{receipt.deliveryTime}</strong>.
+                    com prazo estimado de <strong className="text-white">{receipt.deliveryTime}</strong>. Clique abaixo
+                    para enviar o resumo no WhatsApp e combinar o pagamento.
                   </p>
                 </div>
               </div>
-
-              {/* Bloco de Pagamento no Comprovante */}
-              {receipt.payment.method === 'pix' ? (
-                <div className="rounded-xl border border-[#DC2626]/30 bg-[#0B0B0E] p-5">
-                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#DC2626]">
-                    <QrCode className="h-4 w-4" />
-                    <span>Pagamento via Pix</span>
-                  </div>
-
-                  {receipt.payment.pixPayload ? (
-                    <div className="mt-4 flex flex-col items-center gap-5 sm:flex-row sm:items-start">
-                      <PixQrCanvas payload={receipt.payment.pixPayload} size={196} className="shrink-0" />
-
-                      <div className="w-full flex-1 space-y-3 text-xs">
-                        <div>
-                          <p className="text-sm font-semibold text-white">
-                            Escaneie o QR Code no aplicativo do seu banco
-                          </p>
-                          <p className="mt-0.5 text-[#A1A1AA]">
-                            Valor exato: <strong className="font-mono text-white">{formatCurrency(receipt.total)}</strong>
-                            {' · '}Recebedor: <strong className="text-white">{receipt.payment.pixReceiverName}</strong>
-                            {' · '}
-                            {receipt.payment.pixCity}
-                          </p>
-                        </div>
-
-                        <div className="rounded-lg border border-white/10 bg-[#121216] p-2.5">
-                          <span className="block text-[11px] uppercase tracking-wider text-[#A1A1AA]">
-                            Chave Pix
-                          </span>
-                          <span className="mt-0.5 block break-all font-mono text-xs text-white">
-                            {receipt.payment.pixKey}
-                          </span>
-                        </div>
-
-                        <div className="rounded-lg border border-white/10 bg-[#121216] p-2.5">
-                          <span className="block text-[11px] uppercase tracking-wider text-[#A1A1AA]">
-                            Pix Copia e Cola
-                          </span>
-                          <p className="mt-0.5 max-h-14 overflow-y-auto break-all font-mono text-[11px] text-[#A1A1AA]">
-                            {receipt.payment.pixPayload}
-                          </p>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyPix(receipt.payment.pixPayload)}
-                          className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#DC2626] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#EF4444]"
-                        >
-                          {copiedPix ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                          <span>{copiedPix ? 'Código Pix copiado!' : 'Copiar código Pix Copia e Cola'}</span>
-                        </button>
-
-                        <p className="text-[11px] text-[#A1A1AA]">
-                          Após efetuar o pagamento, envie o comprovante no botão do WhatsApp abaixo para agilizar a
-                          separação.
-                        </p>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-100">
-                      A chave Pix da loja ainda não foi configurada no painel administrativo. Envie o resumo do pedido
-                      pelo WhatsApp abaixo para receber a chave Pix oficial e concluir o pagamento.
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-white/15 bg-[#0B0B0E] p-5">
-                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#DC2626]">
-                    <CreditCard className="h-4 w-4" />
-                    <span>Pagamento no Cartão</span>
-                  </div>
-                  <div className="mt-3 space-y-2 text-sm text-[#FAFAFA]">
-                    <p>
-                      Modalidade:{' '}
-                      <strong className="text-white">
-                        {receipt.payment.cardType}
-                        {receipt.payment.cardType === 'Crédito'
-                          ? ` (${receipt.payment.cardInstallments}x de ${formatCurrency(
-                              receipt.total / Math.max(1, receipt.payment.cardInstallments)
-                            )})`
-                          : ' (à vista)'}
-                      </strong>
-                      {receipt.payment.cardBrand ? ` · ${receipt.payment.cardBrand}` : ''}
-                    </p>
-                    <p className="text-xs text-[#A1A1AA]">
-                      Forma de cobrança:{' '}
-                      <strong className="text-white">{receipt.payment.cardChannel}</strong>
-                    </p>
-                  </div>
-
-                  {receipt.payment.cardChannel === 'Link de pagamento' && receipt.payment.cardPaymentLink ? (
-                    <div className="mt-4 space-y-2">
-                      <a
-                        href={receipt.payment.cardPaymentLink}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#DC2626] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#EF4444]"
-                      >
-                        <ExternalLink className="h-4 w-4" />
-                        <span>Abrir link seguro de pagamento</span>
-                      </a>
-                      <p className="text-[11px] text-[#A1A1AA]">
-                        Você será direcionado para o ambiente seguro da operadora de pagamento.
-                      </p>
-                    </div>
-                  ) : (
-                    <p className="mt-3 rounded-lg border border-white/10 bg-[#121216] p-3 text-xs text-[#A1A1AA]">
-                      O entregador levará a maquininha no endereço informado. Confirme seu pedido no WhatsApp abaixo
-                      para iniciar o envio.
-                    </p>
-                  )}
-                </div>
-              )}
 
               <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                 <div className="rounded-xl border border-white/10 bg-[#0B0B0E] p-5">
@@ -675,157 +480,6 @@ export function CheckoutModal({
                 </div>
               </div>
 
-              {/* Forma de Pagamento */}
-              <div className="space-y-4 rounded-xl border border-white/10 bg-[#0B0B0E] p-4 sm:p-5">
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-white">Forma de Pagamento</h3>
-                  <p className="mt-0.5 text-[11px] text-[#A1A1AA]">
-                    Escolha Pix com QR Code ou pagamento no cartão.
-                  </p>
-                </div>
-
-                <div className={`grid grid-cols-1 gap-3 ${paymentConfig.cardEnabled ? 'sm:grid-cols-2' : ''}`}>
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMethod('pix')}
-                    className={`flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors ${
-                      paymentMethod === 'pix'
-                        ? 'border-[#DC2626] bg-[#DC2626]/10'
-                        : 'border-white/10 bg-[#121216] hover:border-white/25'
-                    }`}
-                  >
-                    <QrCode
-                      className={`mt-0.5 h-5 w-5 shrink-0 ${
-                        paymentMethod === 'pix' ? 'text-[#DC2626]' : 'text-[#A1A1AA]'
-                      }`}
-                    />
-                    <div>
-                      <span className="block text-sm font-semibold text-white">Pix (QR Code)</span>
-                      <span className="block text-[11px] text-[#A1A1AA]">
-                        {paymentConfig.pixConfigured
-                          ? 'Gera QR Code e Copia e Cola na confirmação'
-                          : 'Chave enviada após confirmação no WhatsApp'}
-                      </span>
-                    </div>
-                  </button>
-
-                  {paymentConfig.cardEnabled && (
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('card')}
-                      className={`flex items-start gap-3 rounded-xl border p-3.5 text-left transition-colors ${
-                        paymentMethod === 'card'
-                          ? 'border-[#DC2626] bg-[#DC2626]/10'
-                          : 'border-white/10 bg-[#121216] hover:border-white/25'
-                      }`}
-                    >
-                      <CreditCard
-                        className={`mt-0.5 h-5 w-5 shrink-0 ${
-                          paymentMethod === 'card' ? 'text-[#DC2626]' : 'text-[#A1A1AA]'
-                        }`}
-                      />
-                      <div>
-                        <span className="block text-sm font-semibold text-white">Cartão (Crédito / Débito)</span>
-                        <span className="block text-[11px] text-[#A1A1AA]">
-                          {paymentConfig.cardMode === 'link'
-                            ? 'Via link seguro de pagamento'
-                            : paymentConfig.cardMode === 'both'
-                              ? 'Maquininha na entrega ou link seguro'
-                              : 'Na maquininha durante a entrega'}
-                        </span>
-                      </div>
-                    </button>
-                  )}
-                </div>
-
-                {paymentMethod === 'card' && paymentConfig.cardEnabled && (
-                  <div className="space-y-4 rounded-xl border border-white/10 bg-[#121216] p-4">
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <div>
-                        <label className="mb-1.5 block text-[11px] font-medium text-[#FAFAFA]">Modalidade *</label>
-                        <select
-                          value={cardType}
-                          onChange={(e) => {
-                            const val = e.target.value as 'Crédito' | 'Débito';
-                            setCardType(val);
-                            if (val === 'Débito') setInstallments(1);
-                          }}
-                          className="h-10 w-full rounded-lg border border-white/10 bg-[#09090B] px-3 text-xs text-white focus:border-[#DC2626] focus:outline-none"
-                        >
-                          <option value="Crédito">Crédito</option>
-                          <option value="Débito">Débito</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="mb-1.5 block text-[11px] font-medium text-[#FAFAFA]">Parcelamento</label>
-                        <select
-                          value={cardType === 'Débito' ? 1 : installments}
-                          disabled={cardType === 'Débito'}
-                          onChange={(e) => setInstallments(Number(e.target.value))}
-                          className="h-10 w-full rounded-lg border border-white/10 bg-[#09090B] px-3 text-xs text-white focus:border-[#DC2626] focus:outline-none disabled:opacity-50"
-                        >
-                          {installmentOptions.map((n) => (
-                            <option key={n} value={n}>
-                              {n}x de {formatCurrency(total / n)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="mb-1.5 block text-[11px] font-medium text-[#FAFAFA]">
-                          Bandeira (opcional)
-                        </label>
-                        <select
-                          value={cardBrand}
-                          onChange={(e) => setCardBrand(e.target.value)}
-                          className="h-10 w-full rounded-lg border border-white/10 bg-[#09090B] px-3 text-xs text-white focus:border-[#DC2626] focus:outline-none"
-                        >
-                          {CARD_BRANDS.map((brand) => (
-                            <option key={brand || 'none'} value={brand}>
-                              {brand || 'Não informar'}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    {paymentConfig.cardMode === 'both' && paymentConfig.cardPaymentLink && (
-                      <div>
-                        <label className="mb-1.5 block text-[11px] font-medium text-[#FAFAFA]">
-                          Como prefere pagar no cartão?
-                        </label>
-                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          {(['Maquininha na entrega', 'Link de pagamento'] as const).map((option) => (
-                            <button
-                              key={option}
-                              type="button"
-                              onClick={() => setCardChannel(option)}
-                              className={`h-9 rounded-lg border text-xs font-medium transition-colors ${
-                                cardChannel === option
-                                  ? 'border-[#DC2626] bg-[#DC2626]/15 text-white'
-                                  : 'border-white/10 bg-[#09090B] text-[#A1A1AA] hover:text-white'
-                              }`}
-                            >
-                              {option}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="flex items-start gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3 text-[11px] text-emerald-200/90">
-                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-                      <span>
-                        Por segurança, nunca solicitamos nem armazenamos número do cartão, validade ou CVV neste site.
-                        A cobrança é feita diretamente na maquininha ou pelo link seguro da operadora.
-                      </span>
-                    </div>
-                  </div>
-                )}
-              </div>
-
               <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/10 bg-[#0B0B0E] p-3.5">
                 <input
                   type="checkbox"
@@ -851,13 +505,15 @@ export function CheckoutModal({
                     <span>Confirmando pedido...</span>
                   </>
                 ) : (
-                  <span>
-                    {paymentMethod === 'pix'
-                      ? `Confirmar e gerar Pix · ${formatCurrency(total)}`
-                      : `Confirmar pedido (Cartão) · ${formatCurrency(total)}`}
-                  </span>
+                  <>
+                    <MessageCircle className="h-4 w-4" />
+                    <span>Confirmar pedido · {formatCurrency(total)}</span>
+                  </>
                 )}
               </button>
+              <p className="text-center text-[11px] text-[#A1A1AA]">
+                Ao confirmar, você será direcionado para enviar o resumo e combinar o pagamento pelo WhatsApp.
+              </p>
             </form>
           )}
         </div>

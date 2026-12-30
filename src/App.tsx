@@ -16,22 +16,11 @@ import type {
   CartItem,
   Category,
   OrderReceipt,
-  PaymentConfig,
   Product,
   ProductVariant,
   Region,
   StoreSettings,
 } from './types/store';
-
-const DEFAULT_PAYMENT_CONFIG: PaymentConfig = {
-  pixConfigured: false,
-  pixReceiverName: 'RW VAPER',
-  pixCity: 'RECIFE',
-  cardEnabled: true,
-  cardMode: 'delivery',
-  cardPaymentLink: '',
-  cardMaxInstallments: 6,
-};
 
 const DEFAULT_SETTINGS: StoreSettings = {
   brand_name: 'RW VAPER',
@@ -44,7 +33,6 @@ const DEFAULT_SETTINGS: StoreSettings = {
 
 export default function App() {
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_SETTINGS);
-  const [paymentConfig, setPaymentConfig] = useState<PaymentConfig>(DEFAULT_PAYMENT_CONFIG);
   const [regions, setRegions] = useState<Region[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [bootstrapLoading, setBootstrapLoading] = useState<boolean>(true);
@@ -85,9 +73,6 @@ export default function App() {
     try {
       const data = await api.getBootstrap();
       setSettings({ ...DEFAULT_SETTINGS, ...data.settings });
-      if (data.paymentConfig) {
-        setPaymentConfig({ ...DEFAULT_PAYMENT_CONFIG, ...data.paymentConfig });
-      }
       setRegions(data.regions);
       setCategories(data.categories);
     } catch (err) {
@@ -348,7 +333,6 @@ export default function App() {
         isOpen={checkoutOpen}
         items={cart}
         selectedRegion={selectedRegion}
-        paymentConfig={paymentConfig}
         appliedCoupon={appliedCoupon}
         onApplyCoupon={(coupon) => {
           setAppliedCoupon(coupon);
